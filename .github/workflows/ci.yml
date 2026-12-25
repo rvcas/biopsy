@@ -45,8 +45,8 @@ jobs:
 
       - name: Lint
         run: |
-          blood lint src/
-          blood lint stdio/src/
+          blood lint packages/biopsy/src/
+          blood lint packages/stdio/src/
 
       - name: Test
         env:

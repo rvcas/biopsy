@@ -13,13 +13,13 @@ Miette-inspired pretty diagnostic reporting for [Blood](https://blood-lang.org),
 Pure core (`caps: []`):
 
 ```sh
-blood pkg add github:rvcas/biopsy@v0.2.0
+blood pkg add github:rvcas/biopsy@v0.2.1 --path packages/biopsy
 ```
 
 Optional host terminal/stderr layers (`caps: [.Env, .Stdio]`):
 
 ```sh
-blood pkg add github:rvcas/biopsy@v0.2.0 --path stdio --caps Env,Stdio
+blood pkg add github:rvcas/biopsy@v0.2.1 --path packages/stdio --caps Env,Stdio
 ```
 
 ## Idiomatic Blood Usage (Services & Layers)
@@ -165,7 +165,7 @@ let compact = biopsy.render_compact(report)
 
 ```sh
 blood check
-blood lint src/
-blood lint stdio/src/
+blood lint packages/biopsy/src/
+blood lint packages/stdio/src/
 blood test
 ```

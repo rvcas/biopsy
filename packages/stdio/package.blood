@@ -3,7 +3,7 @@
 /// Separate from root `biopsy` so pure/WASM consumers remain strictly `caps: []`.
 Package {
     name: "biopsy.stdio"
-    version: "0.2.0"
+    version: "0.2.1"
     src: "src"
     caps: [.Env, .Stdio]
     deps: [
