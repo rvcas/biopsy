@@ -1,0 +1,12 @@
+/// Host terminal and stderr layers for `biopsy` (`namespace biopsy.stdio`).
+///
+/// Separate from root `biopsy` so pure/WASM consumers remain strictly `caps: []`.
+Package {
+    name: "biopsy.stdio"
+    version: "0.2.0"
+    src: "src"
+    caps: [.Env, .Stdio]
+    deps: [
+        Dep { name: "biopsy", caps: [] }
+    ]
+}

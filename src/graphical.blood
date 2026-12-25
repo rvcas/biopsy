@@ -890,21 +890,18 @@ priv fn anchor_col_taken(anchors: [LineAnchor], col: u64) -> bool {
     false
 }
 
-priv fn render_source_block<H: Highlighter>(
+priv fn render_source_block_lines(
     h: GraphicalHandler,
     r: Report,
     src: NamedSource,
-    source_id: u32,
-    hl: H,
+    resolved: [ResolvedLabel],
+    visible: [u64],
+    styled_lines: [str],
     indent: str,
     mut out: str,
 ) {
     let chars = h.theme.characters
     let styles = h.theme.styles
-    let resolved = resolve_labels_for_source(r, src, source_id, h.tab_width)
-    if resolved.is_empty() {
-        return
-    }
 
     // Header location from primary label (or first label)
     let hdr_line: u64 = resolved[0].start_line + 1u64
@@ -917,10 +914,6 @@ priv fn render_source_block<H: Highlighter>(
         }
     }
 
-    let visible = compute_visible_lines(resolved, src.line_count(), h.context_lines)
-    if visible.is_empty() {
-        return
-    }
     let max_line_num = visible[visible.len() - 1u64] + 1u64
     let linum_width = digit_count(max_line_num)
     if linum_width < 2u64 {
@@ -947,7 +940,6 @@ priv fn render_source_block<H: Highlighter>(
     out.push(styles.gutter.apply(chars.rbox))
     out.push("\n")
 
-    let allow_color = !styles.error.is_plain() || !styles.gutter.is_plain()
     let prev_line: Option<u64> = Option.None
 
     for vi in 0..visible.len() {
@@ -979,11 +971,6 @@ priv fn render_source_block<H: Highlighter>(
         }
         prev_line = Option.Some(line_idx)
 
-        // Source code row
-        let raw_line = src.line_text(line_idx)
-        let hl_spans = H.highlight_line(hl, src.language, raw_line)
-        let styled_line = style_source_line(raw_line, hl_spans, h.tab_width, allow_color)
-
         out.push(indent)
         out.push(" ")
         out.push(styles.linum.apply(pad_left(std.text.show(line_idx + 1u64), linum_width)))
@@ -991,7 +978,7 @@ priv fn render_source_block<H: Highlighter>(
         out.push(styles.gutter.apply(chars.vbar))
         out.push(" ")
         render_multiline_rails(chars, styles, r.severity, ml_labels, line_idx, true, mut out)
-        out.push(styled_line)
+        out.push(styled_lines[vi])
         out.push("\n")
 
         // Single-line labels on this line
@@ -1014,6 +1001,65 @@ priv fn render_source_block<H: Highlighter>(
     out.push(" ")
     out.push(styles.gutter.apply("${chars.lbot}${repeat_str(chars.hbar, 4u64)}"))
     out.push("\n")
+}
+
+priv fn render_source_block<H: Highlighter>(
+    h: GraphicalHandler,
+    r: Report,
+    src: NamedSource,
+    source_id: u32,
+    hl: H,
+    indent: str,
+    mut out: str,
+) {
+    let resolved = resolve_labels_for_source(r, src, source_id, h.tab_width)
+    if resolved.is_empty() {
+        return
+    }
+    let visible = compute_visible_lines(resolved, src.line_count(), h.context_lines)
+    if visible.is_empty() {
+        return
+    }
+    let styles = h.theme.styles
+    let allow_color = !styles.error.is_plain() || !styles.gutter.is_plain()
+    let styled_lines = Vec.with_capacity<str>(visible.len())
+    for vi in 0..visible.len() {
+        let raw_line = src.line_text(visible[vi])
+        let hl_spans = H.highlight_line(hl, src.language, raw_line)
+        styled_lines.push(style_source_line(raw_line, hl_spans, h.tab_width, allow_color))
+    }
+    render_source_block_lines(h, r, src, resolved, visible, styled_lines, indent, mut out)
+}
+
+priv fn render_source_block_ambient(
+    h: GraphicalHandler,
+    r: Report,
+    src: NamedSource,
+    source_id: u32,
+    indent: str,
+    mut out: str,
+) needs { Highlight } {
+    let resolved = resolve_labels_for_source(r, src, source_id, h.tab_width)
+    if resolved.is_empty() {
+        return
+    }
+    let visible = compute_visible_lines(resolved, src.line_count(), h.context_lines)
+    if visible.is_empty() {
+        return
+    }
+    let styles = h.theme.styles
+    let allow_color = !styles.error.is_plain() || !styles.gutter.is_plain()
+    let styled_lines = Vec.with_capacity<str>(visible.len())
+    for vi in 0..visible.len() {
+        let raw_line = src.line_text(visible[vi])
+        let hl_spans = if allow_color {
+            Highlight.highlight_line(src.language, raw_line)
+        } else {
+            Vec.new<HighlightSpan>()
+        }
+        styled_lines.push(style_source_line(raw_line, hl_spans, h.tab_width, allow_color))
+    }
+    render_source_block_lines(h, r, src, resolved, visible, styled_lines, indent, mut out)
 }
 
 priv fn render_help(h: GraphicalHandler, help: str, indent: str, mut out: str) {
@@ -1066,6 +1112,35 @@ priv fn render_report_inner<H: Highlighter>(
     }
 }
 
+priv fn render_report_inner_ambient(
+    h: GraphicalHandler,
+    r: Report,
+    indent: str,
+    mut out: str,
+) needs { Highlight } {
+    render_header(h, r, indent, mut out)
+
+    let order = collect_source_order(r)
+    for i in 0..order.len() {
+        let sid = order[i]
+        match r.sources.get(sid) {
+            .Some(src) => render_source_block_ambient(h, r, src, sid, indent, mut out)
+            .None => {}
+        }
+    }
+
+    match r.help {
+        .Some(help) if help != "" => render_help(h, help, indent, mut out)
+        _ => {}
+    }
+
+    for i in 0..r.related.len() {
+        out.push("\n")
+        let rel_indent = "${indent}  "
+        render_report_inner_ambient(h, r.related[i], rel_indent, mut out)
+    }
+}
+
 /// Render any `Diagnostic` as a formatted graphical string (without syntax highlighting).
 pub fn GraphicalHandler.render<D: Diagnostic>(h: GraphicalHandler, diag: D) -> str {
     h.render_with_highlighter<D, NoHighlight>(diag, NoHighlight {})
@@ -1080,5 +1155,16 @@ pub fn GraphicalHandler.render_with_highlighter<D: Diagnostic, H: Highlighter>(
     let report = D.diagnostic(diag)
     let out: str = ""
     render_report_inner<H>(h, report, hl, "", mut out)
+    out
+}
+
+/// Render any `Diagnostic` as a formatted graphical string using the ambient `biopsy.Highlight` service.
+pub fn GraphicalHandler.render_ambient<D: Diagnostic>(
+    h: GraphicalHandler,
+    diag: D,
+) -> str needs { Highlight } {
+    let report = D.diagnostic(diag)
+    let out: str = ""
+    render_report_inner_ambient(h, report, "", mut out)
     out
 }

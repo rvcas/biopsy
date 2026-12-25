@@ -406,3 +406,93 @@ test "derive_diagnostic_doc_fallback_and_dynamic_fields" {
     assert(rep.related.len() == 1u64)
     assert(rep.related[0].message == "low-level parse failure at byte 7")
 }
+
+// ---------------------------------------------------------------------------
+// Service & Layer tests (`Highlight`, `Reporter`, `Sink`)
+// ---------------------------------------------------------------------------
+
+priv layer TestKeywordHighlight: biopsy.Highlight {
+    fn highlight_line(language: str, line: str) -> Vec<HighlightSpan> {
+        KeywordHighlighter {}.highlight_line(language, line)
+    }
+}
+
+priv fn emit_compiler_pass_diags() needs { biopsy.Sink } {
+    biopsy.emit(
+        Report.advice("style suggestion")
+            .with_code("A01")
+            .with_primary_label(SourceSpan.new(0u64, 3u64), "advice here"),
+    )
+    biopsy.emit(
+        Report.warning("unused binding")
+            .with_code("W01")
+            .with_primary_label(SourceSpan.new(4u64, 1u64), "unused"),
+    )
+    biopsy.emit(
+        Report.error("type mismatch")
+            .with_code("E01")
+            .with_primary_label(SourceSpan.new(8u64, 4u64), "expected Int"),
+    )
+}
+
+test "reporter_and_highlight_services" {
+    let ns = NamedSource.new("demo.nash", "let x = true\n").with_language("nash")
+    let rep = Report.error("bad value")
+        .with_code("E42")
+        .with_source(ns)
+        .with_primary_label(SourceSpan.new(8u64, 4u64), "here")
+
+    let plain = provide { Reporter.Plain } { biopsy.report(rep) }
+    assert(contains_substr(plain, "╭─[demo.nash:1:9]"))
+    assert(!contains_substr(plain, "\x1b["))
+
+    let json = provide { Reporter.Json } { biopsy.report(rep) }
+    assert(contains_substr(json, "\"code\":\"E42\""))
+    assert(contains_substr(json, "\"filename\":\"demo.nash\""))
+
+    let compact = provide { Reporter.Compact } { biopsy.report(rep) }
+    assert(compact == "demo.nash:1:9: error[E42]: bad value\n")
+
+    let colored = provide { Reporter.Graphical, TestKeywordHighlight } { biopsy.report(rep) }
+    assert(contains_substr(colored, "\x1b[1;36mlet\x1b[0m"))
+}
+
+test "sink_collect_filter_deny_warnings_with_sources_and_tee" {
+    let ns = NamedSource.new("pass.nash", "let x = true\n")
+    let sm = SourceMap.from_single(ns)
+
+    // Filter drops Advice, DenyWarnings promotes Warning -> Error, WithSources attaches SourceMap
+    let buf = Sink.Buffer.new()
+    defer { Sink.Buffer.close(move buf) }
+    provide { Sink.Collect(buf), Sink.WithSources(move sm), Sink.DenyWarnings, Sink.Filter(.Warning) } {
+        emit_compiler_pass_diags()
+    }
+
+    assert(buf.len() == 2u64)
+    assert(buf.has_errors())
+    assert(buf.count(.Error) == 2u64)
+    assert(buf.count(.Warning) == 0u64)
+
+    let items = buf.snapshot()
+    assert(items[0].code == Option.Some("W01"))
+    assert(items[0].severity == .Error)
+    assert(!items[0].sources.is_empty())
+    assert(items[1].code == Option.Some("E01"))
+    assert(items[1].severity == .Error)
+    assert(!items[1].sources.is_empty())
+
+    // Tee records into both primary and secondary buffers
+    let a = Sink.Buffer.new()
+    let b = Sink.Buffer.new()
+    defer { Sink.Buffer.close(move a) }
+    defer { Sink.Buffer.close(move b) }
+    provide { Sink.Collect(a), Sink.Tee(b) } {
+        biopsy.emit(Report.error("teed"))
+    }
+    assert(a.len() == 1u64)
+    assert(b.len() == 1u64)
+    let drained = a.drain()
+    assert(drained.len() == 1u64)
+    assert(a.is_empty())
+}
+

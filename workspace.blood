@@ -1,0 +1,5 @@
+/// Biopsy workspace grouping the pure `biopsy` diagnostic core (`caps: []`) and the optional
+/// `biopsy.stdio` host terminal/stderr layers (`caps: [.Env, .Stdio]`).
+Workspace {
+    members: [".", "stdio"]
+}

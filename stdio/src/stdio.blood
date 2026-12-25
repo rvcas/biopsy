@@ -1,0 +1,113 @@
+/// Host terminal and `stderr` layers for `biopsy` (`caps: [.Env, .Stdio]`).
+///
+/// Provides TTY/`NO_COLOR`-aware `biopsy.Reporter` layers (`AutoReporter`, `FormatReporter`) and
+/// a `StderrSink` layer for `biopsy.Sink`, all compatible with Blood's `shareable` parallel tasks.
+namespace biopsy.stdio
+
+/// Output format selector compatible with `@derive(cli.Command)` options (`--format=...`).
+@derive(Copy, Eq, Show, cli.Value)
+pub enum Format {
+    /// Automatically pick color Unicode on a color TTY, or plain Unicode when piped / `NO_COLOR`.
+    Auto,
+    /// Rounded Unicode box-drawing with 16-color ANSI styling.
+    Graphical,
+    /// Rounded Unicode box-drawing with 24-bit RGB styling.
+    Rgb,
+    /// Rounded Unicode box-drawing with no ANSI escape codes.
+    Plain,
+    /// ASCII box-drawing with no ANSI escape codes.
+    Ascii,
+    /// Screen-reader / plain-text accessible narrative format.
+    Narratable,
+    /// Structured RFC 8259 JSON format.
+    Json,
+    /// Single-line `file:line:col: severity[code]: message` format.
+    Compact,
+}
+
+/// Detect whether stderr should emit ANSI colors, honoring `CLICOLOR_FORCE`, `NO_COLOR`,
+/// `CLICOLOR`, and `std.sys.Stdio.is_tty(2)`.
+pub fn should_color() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    match std.sys.Env.var("CLICOLOR_FORCE") {
+        .Some(v) if v != "" && v != "0" => return true
+        _ => {}
+    }
+    match std.sys.Env.var("NO_COLOR") {
+        .Some(v) if v != "" => return false
+        _ => {}
+    }
+    match std.sys.Env.var("CLICOLOR") {
+        .Some(v) if v == "0" => return false
+        _ => {}
+    }
+    std.sys.Stdio.is_tty(2i32)
+}
+
+/// Resolve `.Auto` into `.Graphical` or `.Plain` using `should_color()` (`NO_COLOR`,
+/// `CLICOLOR_FORCE`, `CLICOLOR`, and stderr TTY detection). Leave explicit formats unchanged.
+pub fn Format.resolve(fmt: Format) -> Format needs { std.sys.Env, std.sys.Stdio } {
+    match fmt {
+        .Auto => if should_color() { .Graphical } else { .Plain }
+        _ => fmt
+    }
+}
+
+/// Write a rendered diagnostic string directly to `stderr` (ignoring broken-pipe SIGPIPE).
+/// Returns `true` when the write succeeded and `false` on `std.sys.IoError`.
+pub fn write_stderr(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(text))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Render any `biopsy.Diagnostic` via the active `biopsy.Reporter` and write it to `stderr`.
+pub fn eprint<D: biopsy.Diagnostic>(diag: D) needs { biopsy.Reporter, std.sys.Stdio } {
+    let _ = write_stderr(biopsy.report<D>(diag))
+}
+
+/// TTY-detecting `biopsy.Reporter` layer (shareable across parallel tasks): uses Unicode + ANSI
+/// color when stderr is a TTY (with ambient `biopsy.Highlight`), or plain Unicode when piped.
+/// For `NO_COLOR` / `CLICOLOR_FORCE` env support as well, resolve with `Format.Auto.resolve()`
+/// and pass into `FormatReporter`.
+pub layer AutoReporter: biopsy.Reporter needs { biopsy.Highlight, std.sys.Stdio } {
+    fn render(report: biopsy.Report) -> str {
+        if std.sys.Stdio.is_tty(2i32) {
+            biopsy.GraphicalHandler.new().render_ambient(report)
+        } else {
+            biopsy.GraphicalHandler.unicode_nocolor().render(report)
+        }
+    }
+}
+
+/// Configurable `biopsy.Reporter` layer driven by a `biopsy.stdio.Format` value (shareable across
+/// parallel tasks). Call `fmt.resolve()` beforehand to honor `NO_COLOR` / `CLICOLOR_FORCE`; an
+/// unresolved `.Auto` falls back to `std.sys.Stdio.is_tty(2)`.
+pub layer FormatReporter(fmt: Format): biopsy.Reporter needs { biopsy.Highlight, std.sys.Stdio } {
+    fn render(report: biopsy.Report) -> str {
+        match fmt {
+            .Auto => if std.sys.Stdio.is_tty(2i32) {
+                biopsy.GraphicalHandler.new().render_ambient(report)
+            } else {
+                biopsy.GraphicalHandler.unicode_nocolor().render(report)
+            }
+            .Graphical => biopsy.GraphicalHandler.new().render_ambient(report)
+            .Rgb => biopsy.GraphicalHandler.with_theme(biopsy.GraphicalTheme.rgb()).render_ambient(report)
+            .Plain => biopsy.GraphicalHandler.unicode_nocolor().render(report)
+            .Ascii => biopsy.GraphicalHandler.ascii_nocolor().render(report)
+            .Narratable => biopsy.NarratableHandler.new().render(report)
+            .Json => biopsy.JsonHandler.new().render(report)
+            .Compact => biopsy.CompactHandler.new().render(report)
+        }
+    }
+}
+
+/// `biopsy.Sink` layer that renders every emitted diagnostic through the active `biopsy.Reporter`
+/// and writes it to `stderr`.
+pub layer StderrSink: biopsy.Sink needs { biopsy.Reporter, std.sys.Stdio } {
+    fn emit(report: biopsy.Report) {
+        let _ = write_stderr(biopsy.Reporter.render(report))
+    }
+}

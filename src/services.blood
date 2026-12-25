@@ -1,0 +1,302 @@
+/// Pure Blood services and composable layers for `biopsy` (`caps: []`).
+///
+/// Replaces global mutable hooks with lexically scoped Blood services:
+/// - `biopsy.Highlight` — ambient line-oriented syntax highlighting (`default Highlight.None`).
+/// - `biopsy.Reporter` — ambient diagnostic formatter (`default Reporter.Graphical`).
+/// - `biopsy.Sink` — ambient diagnostic collector/emitter (`default Sink.Drop`), with wrapping
+///   layers (`Sink.WithSources`, `Sink.WithSource`, `Sink.Filter`, `Sink.DenyWarnings`,
+///   `Sink.Tee`) and an in-memory `Sink.Buffer` + `Sink.Collect` layer.
+namespace biopsy
+
+// ---------------------------------------------------------------------------
+// Highlight service (ambient syntax highlighting)
+// ---------------------------------------------------------------------------
+
+/// Ambient line-oriented syntax highlighter service used by graphical `Reporter` layers.
+pub shareable service Highlight default Highlight.None {
+    fn highlight_line(language: str, line: str) -> Vec<HighlightSpan>;
+}
+
+/// Default no-op highlighter layer (emits no extra syntax coloring).
+pub layer Highlight.None: Highlight {
+    fn highlight_line(language: str, line: str) -> Vec<HighlightSpan> {
+        let _ = language
+        let _ = line
+        Vec.new<HighlightSpan>()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reporter service (replaces Rust's global `miette::set_hook`)
+// ---------------------------------------------------------------------------
+
+/// Ambient diagnostic formatter service. Wire a layer once at `main` or in a test with `provide`.
+pub shareable service Reporter default Reporter.Graphical {
+    fn render(report: Report) -> str;
+}
+
+/// Default graphical reporter: rounded Unicode box-drawing with 16-color ANSI styling
+/// and ambient `biopsy.Highlight` syntax highlighting.
+pub layer Reporter.Graphical: Reporter needs { Highlight } {
+    fn render(report: Report) -> str {
+        GraphicalHandler.new().render_ambient(report)
+    }
+}
+
+/// Graphical reporter using 24-bit RGB styling and ambient `biopsy.Highlight`.
+pub layer Reporter.Rgb: Reporter needs { Highlight } {
+    fn render(report: Report) -> str {
+        GraphicalHandler.with_theme(GraphicalTheme.rgb()).render_ambient(report)
+    }
+}
+
+/// Graphical reporter using rounded Unicode box-drawing with no ANSI escape codes.
+pub layer Reporter.Plain: Reporter {
+    fn render(report: Report) -> str {
+        GraphicalHandler.unicode_nocolor().render(report)
+    }
+}
+
+/// Graphical reporter using ASCII box-drawing with no ANSI escape codes.
+pub layer Reporter.Ascii: Reporter {
+    fn render(report: Report) -> str {
+        GraphicalHandler.ascii_nocolor().render(report)
+    }
+}
+
+/// Graphical reporter using ASCII box-drawing with 16-color ANSI styling.
+pub layer Reporter.AsciiColor: Reporter needs { Highlight } {
+    fn render(report: Report) -> str {
+        GraphicalHandler.with_theme(GraphicalTheme.ascii()).render_ambient(report)
+    }
+}
+
+/// Screen-reader and plain-text friendly narrative reporter.
+pub layer Reporter.Narratable: Reporter {
+    fn render(report: Report) -> str {
+        NarratableHandler.new().render(report)
+    }
+}
+
+/// Structured RFC 8259 JSON reporter for editors, LSPs, and CI tooling.
+pub layer Reporter.Json: Reporter {
+    fn render(report: Report) -> str {
+        JsonHandler.new().render(report)
+    }
+}
+
+/// Compact single-line reporter (`file:line:col: severity[code]: message`).
+pub layer Reporter.Compact: Reporter {
+    fn render(report: Report) -> str {
+        CompactHandler.new().render(report)
+    }
+}
+
+/// Graphical reporter using a custom `GraphicalHandler` configuration and ambient `biopsy.Highlight`.
+pub layer Reporter.With(move handler: GraphicalHandler): Reporter needs { Highlight } {
+    fn render(report: Report) -> str {
+        handler.render_ambient(report)
+    }
+}
+
+/// Render any `Diagnostic` through the active `biopsy.Reporter` service.
+pub fn report<D: Diagnostic>(diag: D) -> str needs { Reporter } {
+    Reporter.render(D.diagnostic(diag))
+}
+
+// ---------------------------------------------------------------------------
+// Sink service (ambient diagnostic collection, filtering, and source attachment)
+// ---------------------------------------------------------------------------
+
+/// Ambient diagnostic sink service for emitting errors, warnings, and advice without threading
+/// mutable diagnostic vectors through compiler or parser passes.
+pub shareable service Sink default Sink.Drop {
+    fn emit(report: Report);
+}
+
+/// Default no-op sink that discards emitted diagnostics.
+pub layer Sink.Drop: Sink {
+    fn emit(report: Report) {
+        let _ = report
+    }
+}
+
+/// Emit any `Diagnostic` into the active `biopsy.Sink`.
+pub fn emit<D: Diagnostic>(diag: D) needs { Sink } {
+    Sink.emit(D.diagnostic(diag))
+}
+
+/// Emit a pre-built `Report` into the active `biopsy.Sink`.
+pub fn emit_report(r: Report) needs { Sink } {
+    Sink.emit(r)
+}
+
+priv fn severity_rank(s: Severity) -> u8 {
+    match s {
+        .Advice => 0u8
+        .Warning => 1u8
+        .Error => 2u8
+    }
+}
+
+/// Wrapping sink layer that drops any diagnostic less severe than `min_severity`.
+/// Put closer to the call site (to the right in `provide`) so dropped diagnostics never reach
+/// downstream sinks.
+pub layer Sink.Filter(min_severity: Severity): Sink needs { Sink } {
+    fn emit(report: Report) {
+        if severity_rank(report.severity) >= severity_rank(min_severity) {
+            Sink.emit(report)
+        }
+    }
+}
+
+/// Wrapping sink layer that promotes `.Warning` diagnostics to `.Error` (like `-Werror`).
+pub layer Sink.DenyWarnings: Sink needs { Sink } {
+    fn emit(report: Report) {
+        if report.severity == .Warning {
+            let promoted = report.clone().with_severity(.Error)
+            Sink.emit(promoted)
+        } else {
+            Sink.emit(report)
+        }
+    }
+}
+
+/// Wrapping sink layer that attaches `sources` to any emitted `Report` whose own `sources` is empty.
+pub layer Sink.WithSources(move sources: SourceMap): Sink needs { Sink } {
+    fn emit(report: Report) {
+        if report.sources.is_empty() {
+            let enriched = report.clone().with_source_map(sources)
+            Sink.emit(enriched)
+        } else {
+            Sink.emit(report)
+        }
+    }
+}
+
+/// Wrapping sink layer that attaches a single `NamedSource` to any emitted `Report` lacking sources.
+pub layer Sink.WithSource(move src: NamedSource): Sink needs { Sink } {
+    fn emit(report: Report) {
+        if report.sources.is_empty() {
+            let enriched = report.clone().with_source(src)
+            Sink.emit(enriched)
+        } else {
+            Sink.emit(report)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Thread-safe in-memory Sink.Buffer + Sink.Collect / Sink.Tee layers
+// ---------------------------------------------------------------------------
+
+priv struct BufferState {
+    reports: Vec<Report>,
+}
+
+/// Caller-owned thread-safe diagnostic collector passed by read borrow into `Sink.Collect` or
+/// `Sink.Tee`. Release with `Sink.Buffer.close(move buf)` when finished.
+pub struct Sink.Buffer {
+    priv inner: std.sync.Shared<std.sync.Mutex<BufferState>>,
+}
+
+/// Create a new empty `Sink.Buffer`.
+pub fn Sink.Buffer.new() -> Sink.Buffer {
+    let st = BufferState { reports: Vec.new<Report>() }
+    Sink.Buffer { inner: std.sync.Shared.new_mutex<BufferState>(move st) }
+}
+
+/// Record a `Report` into `buf`.
+pub fn Sink.Buffer.push(buf: Sink.Buffer, r: Report) {
+    std.sync.Shared.with_mutex<BufferState, ()>(buf.inner, |mut st: BufferState| -> () {
+        st.reports.push(r.clone())
+    })
+}
+
+/// Total number of diagnostics currently stored in `buf`.
+pub fn Sink.Buffer.len(buf: Sink.Buffer) -> u64 {
+    std.sync.Shared.with_mutex<BufferState, u64>(buf.inner, |mut st: BufferState| -> u64 {
+        st.reports.len()
+    })
+}
+
+/// Whether `buf` holds zero diagnostics.
+pub fn Sink.Buffer.is_empty(buf: Sink.Buffer) -> bool {
+    buf.len() == 0u64
+}
+
+/// Whether `buf` contains at least one `.Error`-severity diagnostic.
+pub fn Sink.Buffer.has_errors(buf: Sink.Buffer) -> bool {
+    std.sync.Shared.with_mutex<BufferState, bool>(buf.inner, |mut st: BufferState| -> bool {
+        for i in 0..st.reports.len() {
+            if st.reports[i].severity == .Error {
+                return true
+            }
+        }
+        false
+    })
+}
+
+/// Count diagnostics in `buf` matching `severity`.
+pub fn Sink.Buffer.count(buf: Sink.Buffer, severity: Severity) -> u64 {
+    std.sync.Shared.with_mutex<BufferState, u64>(buf.inner, |mut st: BufferState| -> u64 {
+        let n: u64 = 0u64
+        for i in 0..st.reports.len() {
+            if st.reports[i].severity == severity {
+                n += 1u64
+            }
+        }
+        n
+    })
+}
+
+/// Return a cloned snapshot of all collected reports in emission order.
+pub fn Sink.Buffer.snapshot(buf: Sink.Buffer) -> Vec<Report> {
+    std.sync.Shared.with_mutex<BufferState, Vec<Report>>(buf.inner, |mut st: BufferState| -> Vec<Report> {
+        let out = Vec.with_capacity<Report>(st.reports.len())
+        for i in 0..st.reports.len() {
+            out.push(st.reports[i].clone())
+        }
+        out
+    })
+}
+
+/// Move all collected reports out in emission order, leaving `buf` empty.
+pub fn Sink.Buffer.drain(buf: Sink.Buffer) -> Vec<Report> {
+    std.sync.Shared.with_mutex<BufferState, Vec<Report>>(buf.inner, |mut st: BufferState| -> Vec<Report> {
+        let out = Vec.with_capacity<Report>(st.reports.len())
+        for i in 0..st.reports.len() {
+            out.push(st.reports[i].clone())
+        }
+        st.reports.clear()
+        out
+    })
+}
+
+/// Clear all collected reports from `buf`.
+pub fn Sink.Buffer.clear(buf: Sink.Buffer) {
+    std.sync.Shared.with_mutex<BufferState, ()>(buf.inner, |mut st: BufferState| -> () {
+        st.reports.clear()
+    })
+}
+
+/// Release a `Sink.Buffer`.
+pub fn Sink.Buffer.close(move buf: Sink.Buffer) {
+    let Sink.Buffer { inner } = move buf
+    std.sync.Shared.release_mutex<BufferState>(move inner)
+}
+
+/// Terminal sink layer that stores emitted diagnostics into `buf` (ideal for tests and LSPs).
+pub layer Sink.Collect(buf: Sink.Buffer): Sink {
+    fn emit(report: Report) {
+        buf.push(report)
+    }
+}
+
+/// Wrapping sink layer that records emitted diagnostics into `buf` AND forwards them downstream.
+pub layer Sink.Tee(buf: Sink.Buffer): Sink needs { Sink } {
+    fn emit(report: Report) {
+        buf.push(report)
+        Sink.emit(report)
+    }
+}

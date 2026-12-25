@@ -1,31 +1,60 @@
 # biopsy
 
-Miette-inspired pretty diagnostic reporting for [Blood](https://blood-lang.org), complete with a compile-time `@derive(biopsy.Diagnostic)` deriver.
+Miette-inspired pretty diagnostic reporting for [Blood](https://blood-lang.org), complete with a compile-time `@derive(biopsy.Diagnostic)` deriver and composable Blood services & layers.
 
-- **Pure & zero-dependency (`caps: []`)** — works in CLIs, libraries, tests, and WASM without extra host capability grants.
+- **Pure & zero-dependency core (`caps: []`)** — works in CLIs, libraries, tests, and WASM without host capability grants.
 - **`@derive(biopsy.Diagnostic)`** — derive rich diagnostics on structs and enums with `{field}` template interpolation, primary/secondary labels, source code, severities, error codes, help text, URLs, causes, related diagnostics, and `transparent` delegation.
-- **Miette-style graphical renderer** — rounded Unicode or ASCII box drawing, ANSI 16-color / 24-bit RGB / no-color themes, multi-label same-line connectors, multi-line gutter rails, elision, word-wrapping, OSC-8 clickable hyperlinks, cause chains, multi-file `SourceMap` snippets, and pluggable syntax highlighting (`biopsy.Highlighter`).
-- **Multiple report handlers** — `GraphicalHandler`, `NarratableHandler` (screen-reader friendly), `JsonHandler`, and `CompactHandler`.
+- **Idiomatic Blood services & layers** — replaces global mutable hooks (`miette::set_hook`) with lexically scoped, `shareable` services: `biopsy.Highlight`, `biopsy.Reporter`, and `biopsy.Sink` (`Collect`, `Filter`, `DenyWarnings`, `WithSources`, `WithSource`, `Tee`).
+- **Optional `biopsy.stdio` host package (`caps: [.Env, .Stdio]`)** — TTY/`NO_COLOR`/`CLICOLOR_FORCE` auto-detection, `@derive(cli.Value)` `Format` flag, `AutoReporter`, `FormatReporter`, and `StderrSink`.
+- **Multiple report handlers** — `GraphicalHandler` (Unicode/ASCII, ANSI 16-color / 24-bit RGB / plain, multi-label connectors, multi-line gutter rails, elision, OSC-8 hyperlinks, cause chains, multi-file `SourceMap`), `NarratableHandler`, `JsonHandler`, and `CompactHandler`.
 
 ## Install
 
+Pure core (`caps: []`):
+
 ```sh
-blood pkg add github:rvcas/biopsy@v0.1.0
+blood pkg add github:rvcas/biopsy@v0.2.0
 ```
 
-Or in `package.blood`:
+Optional host terminal/stderr layers (`caps: [.Env, .Stdio]`):
+
+```sh
+blood pkg add github:rvcas/biopsy@v0.2.0 --path stdio --caps Env,Stdio
+```
+
+## Idiomatic Blood Usage (Services & Layers)
+
+Wire your highlighter, reporter format, and diagnostic sink once at the CLI boundary — no global hooks and no threading `mut diags: Vec<Diag>` through compiler passes:
 
 ```blood
-Package {
-    name: "my_app"
-    deps: [
-        Dep {
-            name: "biopsy"
-            source: .Git { url: "https://github.com/rvcas/biopsy.git", tag: "v0.1.0" }
-            caps: []
-        }
-    ]
+// Define a syntax highlighter layer for your language once:
+pub layer MyHighlighter: biopsy.Highlight {
+    fn highlight_line(language: str, line: str) -> Vec<biopsy.HighlightSpan> { ... }
 }
+
+// Anywhere in your CLI (`main`):
+let fmt = cli_format.resolve() // honors CLICOLOR_FORCE, NO_COLOR, CLICOLOR, and TTY
+provide {
+    MyHighlighter,
+    biopsy.stdio.FormatReporter(fmt),
+    biopsy.stdio.StderrSink,
+    biopsy.Sink.WithSources(move source_map),
+    biopsy.Sink.Filter(.Warning),
+} {
+    // Deep inside your parser / typechecker:
+    biopsy.emit(my_diagnostic)
+}
+```
+
+And in unit tests, swap `StderrSink` for an in-memory `Sink.Buffer` with zero I/O:
+
+```blood
+let buf = biopsy.Sink.Buffer.new()
+defer { biopsy.Sink.Buffer.close(move buf) }
+provide { biopsy.Sink.Collect(buf), biopsy.Sink.WithSources(move sm) } {
+    run_pass()
+}
+assert(buf.has_errors())
 ```
 
 ## Quick Start with `@derive(biopsy.Diagnostic)`
@@ -105,6 +134,14 @@ let json = biopsy.render_json(report)
 let compact = biopsy.render_compact(report)
 ```
 
+## Services & Layers Reference
+
+| Service | Default Layer | Built-in Layers |
+| --- | --- | --- |
+| `biopsy.Highlight` | `Highlight.None` | `Highlight.None` (plus your own `layer MyLang: biopsy.Highlight`) |
+| `biopsy.Reporter` | `Reporter.Graphical` | `Graphical`, `Rgb`, `Plain`, `Ascii`, `AsciiColor`, `Narratable`, `Json`, `Compact`, `With(handler)`, plus `biopsy.stdio.AutoReporter` & `biopsy.stdio.FormatReporter(fmt)` |
+| `biopsy.Sink` | `Sink.Drop` | `Drop`, `Collect(buf)`, `Tee(buf)`, `Filter(min_severity)`, `DenyWarnings`, `WithSources(sm)`, `WithSource(src)`, plus `biopsy.stdio.StderrSink` |
+
 ## `@biopsy.Diagnostic(...)` Attribute Reference
 
 | Scope | Attribute | Type | Purpose |
@@ -129,5 +166,6 @@ let compact = biopsy.render_compact(report)
 ```sh
 blood check
 blood lint src/
+blood lint stdio/src/
 blood test
 ```

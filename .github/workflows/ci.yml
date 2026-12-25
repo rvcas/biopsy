@@ -44,7 +44,9 @@ jobs:
         run: blood check
 
       - name: Lint
-        run: blood lint src/
+        run: |
+          blood lint src/
+          blood lint stdio/src/
 
       - name: Test
         env:

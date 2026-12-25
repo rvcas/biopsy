@@ -1,0 +1,59 @@
+namespace biopsy.stdio
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let hb = std.bytes.of_str(haystack)
+    let nb = std.bytes.of_str(needle)
+    if nb.len() == 0u64 { return true }
+    if nb.len() > hb.len() { return false }
+    let limit = hb.len() - nb.len()
+    for i in 0..=limit {
+        let matched = for j in 0..nb.len() {
+            if hb[i + j] != nb[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched { return true }
+    }
+    false
+}
+
+test "format_cli_value_parse" {
+    assert(Format.parse("auto")? == .Auto)
+    assert(Format.parse("graphical")? == .Graphical)
+    assert(Format.parse("rgb")? == .Rgb)
+    assert(Format.parse("plain")? == .Plain)
+    assert(Format.parse("ascii")? == .Ascii)
+    assert(Format.parse("narratable")? == .Narratable)
+    assert(Format.parse("json")? == .Json)
+    assert(Format.parse("compact")? == .Compact)
+}
+
+test "format_reporter_renders_each_format" {
+    let ns = biopsy.NamedSource.new("cli.nash", "let x = 1\n")
+    let rep = biopsy.Report.error("bad cli value")
+        .with_code("CLI01")
+        .with_source(ns)
+        .with_primary_label(biopsy.SourceSpan.new(8u64, 1u64), "here")
+
+    provide { std.sys.Host, biopsy.Highlight.None } {
+        let plain = provide { FormatReporter(.Plain) } { biopsy.report(rep) }
+        assert(str_contains(plain, "╭─[cli.nash:1:9]"))
+        assert(!str_contains(plain, "\x1b["))
+
+        let json = provide { FormatReporter(.Json) } { biopsy.report(rep) }
+        assert(str_contains(json, "\"code\":\"CLI01\""))
+
+        let compact = provide { FormatReporter(.Compact) } { biopsy.report(rep) }
+        assert(compact == "cli.nash:1:9: error[CLI01]: bad cli value\n")
+
+        let graphical = provide { FormatReporter(.Graphical) } { biopsy.report(rep) }
+        assert(str_contains(graphical, "\x1b["))
+
+        let resolved = Format.Auto.resolve()
+        assert(resolved == .Graphical || resolved == .Plain)
+        let auto_out = provide { FormatReporter(resolved) } { biopsy.report(rep) }
+        assert(str_contains(auto_out, "cli.nash:1:9"))
+    }
+}
