@@ -1,0 +1,393 @@
+namespace biopsy
+
+/// Terminal color value for ANSI styling.
+@derive(Copy, Eq, Show)
+pub enum Color {
+    Default,
+    Black,
+    Red,
+    Green,
+    Yellow,
+    Blue,
+    Magenta,
+    Cyan,
+    White,
+    BrightBlack,
+    BrightRed,
+    BrightGreen,
+    BrightYellow,
+    BrightBlue,
+    BrightMagenta,
+    BrightCyan,
+    BrightWhite,
+    Ansi256(u8),
+    Rgb { r: u8, g: u8, b: u8 },
+}
+
+/// Composable ANSI text style (foreground, background, and font attributes).
+@derive(Copy, Eq, Show)
+pub struct Style {
+    pub fg: Color = .Default,
+    pub bg: Color = .Default,
+    pub bold: bool = false,
+    pub dim: bool = false,
+    pub italic: bool = false,
+    pub underline: bool = false,
+}
+
+/// Unstyled plain text style (emits no ANSI escapes).
+pub fn Style.plain() -> Style {
+    Style {}
+}
+
+/// Create a style with the given foreground color.
+pub fn Style.color(c: Color) -> Style {
+    Style { fg: c }
+}
+
+/// Return a copy of `s` with bold enabled.
+pub fn Style.with_bold(s: Style) -> Style {
+    Style { bold: true, ..s }
+}
+
+/// Return a copy of `s` with dim/faint enabled.
+pub fn Style.with_dim(s: Style) -> Style {
+    Style { dim: true, ..s }
+}
+
+/// Return a copy of `s` with italic enabled.
+pub fn Style.with_italic(s: Style) -> Style {
+    Style { italic: true, ..s }
+}
+
+/// Return a copy of `s` with underline enabled.
+pub fn Style.with_underline(s: Style) -> Style {
+    Style { underline: true, ..s }
+}
+
+/// Return a copy of `s` with background color `c`.
+pub fn Style.with_bg(s: Style, c: Color) -> Style {
+    Style { bg: c, ..s }
+}
+
+/// Whether this style carries no visual attributes at all.
+pub fn Style.is_plain(s: Style) -> bool {
+    s.fg == .Default && s.bg == .Default && !s.bold && !s.dim && !s.italic && !s.underline
+}
+
+priv fn push_sgr_sep(mut out: str, has_any: bool) -> bool {
+    if has_any {
+        out.push(";")
+    }
+    true
+}
+
+priv fn push_color_sgr(mut out: str, c: Color, is_bg: bool, has_any: bool) -> bool {
+    let base_std: u64 = if is_bg { 40u64 } else { 30u64 }
+    let base_bright: u64 = if is_bg { 100u64 } else { 90u64 }
+    let ext_prefix = if is_bg { "48;" } else { "38;" }
+    match c {
+        .Default => has_any
+        .Black => { let h = push_sgr_sep(mut out, has_any); out.push(std.text.show(base_std + 0u64)); h }
+        .Red => { let h = push_sgr_sep(mut out, has_any); out.push(std.text.show(base_std + 1u64)); h }
+        .Green => { let h = push_sgr_sep(mut out, has_any); out.push(std.text.show(base_std + 2u64)); h }
+        .Yellow => { let h = push_sgr_sep(mut out, has_any); out.push(std.text.show(base_std + 3u64)); h }
+        .Blue => { let h = push_sgr_sep(mut out, has_any); out.push(std.text.show(base_std + 4u64)); h }
+        .Magenta => { let h = push_sgr_sep(mut out, has_any); out.push(std.text.show(base_std + 5u64)); h }
+        .Cyan => { let h = push_sgr_sep(mut out, has_any); out.push(std.text.show(base_std + 6u64)); h }
+        .White => { let h = push_sgr_sep(mut out, has_any); out.push(std.text.show(base_std + 7u64)); h }
+        .BrightBlack => { let h = push_sgr_sep(mut out, has_any); out.push(std.text.show(base_bright + 0u64)); h }
+        .BrightRed => { let h = push_sgr_sep(mut out, has_any); out.push(std.text.show(base_bright + 1u64)); h }
+        .BrightGreen => { let h = push_sgr_sep(mut out, has_any); out.push(std.text.show(base_bright + 2u64)); h }
+        .BrightYellow => { let h = push_sgr_sep(mut out, has_any); out.push(std.text.show(base_bright + 3u64)); h }
+        .BrightBlue => { let h = push_sgr_sep(mut out, has_any); out.push(std.text.show(base_bright + 4u64)); h }
+        .BrightMagenta => { let h = push_sgr_sep(mut out, has_any); out.push(std.text.show(base_bright + 5u64)); h }
+        .BrightCyan => { let h = push_sgr_sep(mut out, has_any); out.push(std.text.show(base_bright + 6u64)); h }
+        .BrightWhite => { let h = push_sgr_sep(mut out, has_any); out.push(std.text.show(base_bright + 7u64)); h }
+        .Ansi256(n) => {
+            let h = push_sgr_sep(mut out, has_any)
+            out.push(ext_prefix)
+            out.push("5;")
+            out.push(std.text.show(n))
+            h
+        }
+        .Rgb { r, g, b } => {
+            let h = push_sgr_sep(mut out, has_any)
+            out.push(ext_prefix)
+            out.push("2;")
+            out.push(std.text.show(r))
+            out.push(";")
+            out.push(std.text.show(g))
+            out.push(";")
+            out.push(std.text.show(b))
+            h
+        }
+    }
+}
+
+/// Emit the opening ANSI SGR escape sequence for `s` (empty when `s.is_plain()`).
+pub fn Style.prefix(s: Style) -> str {
+    if s.is_plain() {
+        return ""
+    }
+    let out: str = "\x1b["
+    let has_any = false
+    if s.bold {
+        has_any = push_sgr_sep(mut out, has_any)
+        out.push("1")
+    }
+    if s.dim {
+        has_any = push_sgr_sep(mut out, has_any)
+        out.push("2")
+    }
+    if s.italic {
+        has_any = push_sgr_sep(mut out, has_any)
+        out.push("3")
+    }
+    if s.underline {
+        has_any = push_sgr_sep(mut out, has_any)
+        out.push("4")
+    }
+    has_any = push_color_sgr(mut out, s.fg, false, has_any)
+    let _ = push_color_sgr(mut out, s.bg, true, has_any)
+    out.push("m")
+    out
+}
+
+/// Apply `s` around `text`, appending an ANSI reset (`\x1b[0m`) when non-plain.
+pub fn Style.apply(s: Style, text: str) -> str {
+    if s.is_plain() || text == "" {
+        return text.clone()
+    }
+    let out = s.prefix()
+    out.push(text)
+    out.push("\x1b[0m")
+    out
+}
+
+/// Wrap `label` in an OSC-8 terminal hyperlink targeting `url`.
+pub fn osc8_link(url: str, label: str) -> str {
+    if url == "" {
+        return label.clone()
+    }
+    let out: str = "\x1b]8;;"
+    out.push(url)
+    out.push("\x1b\\")
+    out.push(label)
+    out.push("\x1b]8;;\x1b\\")
+    out
+}
+
+/// Box-drawing and glyph set used by `GraphicalHandler`.
+@derive(Eq, Show)
+pub struct ThemeCharacters {
+    pub hbar: str,
+    pub vbar: str,
+    pub xbar: str,
+    pub vbar_break: str,
+    pub uarrow: str,
+    pub rarrow: str,
+    pub ltop: str,
+    pub mtop: str,
+    pub rtop: str,
+    pub lbot: str,
+    pub rbot: str,
+    pub mbot: str,
+    pub lbox: str,
+    pub rbox: str,
+    pub lcross: str,
+    pub rcross: str,
+    pub underbar: str,
+    pub underline: str,
+    pub error: str,
+    pub warning: str,
+    pub advice: str,
+}
+
+/// Miette's signature rounded Unicode box-drawing glyph set.
+pub fn ThemeCharacters.unicode() -> ThemeCharacters {
+    ThemeCharacters {
+        hbar: "─",
+        vbar: "│",
+        xbar: "┼",
+        vbar_break: "·",
+        uarrow: "▲",
+        rarrow: "▶",
+        ltop: "╭",
+        mtop: "┬",
+        rtop: "╮",
+        lbot: "╰",
+        rbot: "╯",
+        mbot: "┴",
+        lbox: "[",
+        rbox: "]",
+        lcross: "├",
+        rcross: "┤",
+        underbar: "┬",
+        underline: "─",
+        error: "×",
+        warning: "⚠",
+        advice: "☞",
+    }
+}
+
+/// Pure ASCII box-drawing glyph set for terminals without Unicode support.
+pub fn ThemeCharacters.ascii() -> ThemeCharacters {
+    ThemeCharacters {
+        hbar: "-",
+        vbar: "|",
+        xbar: "+",
+        vbar_break: ":",
+        uarrow: "^",
+        rarrow: ">",
+        ltop: ",",
+        mtop: "v",
+        rtop: ".",
+        lbot: "`",
+        rbot: "'",
+        mbot: "^",
+        lbox: "[",
+        rbox: "]",
+        lcross: "|",
+        rcross: "|",
+        underbar: "|",
+        underline: "^",
+        error: "x",
+        warning: "!",
+        advice: ">",
+    }
+}
+
+/// Color & attribute palette used by `GraphicalHandler`.
+@derive(Eq, Show)
+pub struct ThemeStyles {
+    pub error: Style,
+    pub warning: Style,
+    pub advice: Style,
+    pub help: Style,
+    pub link: Style,
+    pub linum: Style,
+    pub gutter: Style,
+    pub code: Style,
+    pub highlights: Vec<Style>,
+}
+
+/// Standard 16-color ANSI palette inspired by miette.
+pub fn ThemeStyles.ansi() -> ThemeStyles {
+    let hl = Vec.with_capacity<Style>(5u64)
+    hl.push(Style.color(.Red).with_bold())
+    hl.push(Style.color(.Cyan).with_bold())
+    hl.push(Style.color(.Yellow).with_bold())
+    hl.push(Style.color(.Green).with_bold())
+    hl.push(Style.color(.Magenta).with_bold())
+    ThemeStyles {
+        error: Style.color(.Red).with_bold(),
+        warning: Style.color(.Yellow).with_bold(),
+        advice: Style.color(.Cyan).with_bold(),
+        help: Style.color(.Cyan).with_bold(),
+        link: Style.color(.Cyan).with_underline(),
+        linum: Style.color(.BrightBlack),
+        gutter: Style.color(.BrightBlack),
+        code: Style.color(.Red).with_bold(),
+        highlights: hl,
+    }
+}
+
+/// Truecolor 24-bit RGB palette inspired by miette's default RGB theme.
+pub fn ThemeStyles.rgb() -> ThemeStyles {
+    let hl = Vec.with_capacity<Style>(5u64)
+    hl.push(Style.color(.Rgb { r: 246u8, g: 87u8, b: 248u8 }).with_bold())
+    hl.push(Style.color(.Rgb { r: 30u8, g: 201u8, b: 212u8 }).with_bold())
+    hl.push(Style.color(.Rgb { r: 145u8, g: 246u8, b: 111u8 }).with_bold())
+    hl.push(Style.color(.Rgb { r: 255u8, g: 204u8, b: 92u8 }).with_bold())
+    hl.push(Style.color(.Rgb { r: 115u8, g: 165u8, b: 255u8 }).with_bold())
+    ThemeStyles {
+        error: Style.color(.Rgb { r: 255u8, g: 30u8, b: 30u8 }).with_bold(),
+        warning: Style.color(.Rgb { r: 244u8, g: 191u8, b: 117u8 }).with_bold(),
+        advice: Style.color(.Rgb { r: 106u8, g: 159u8, b: 181u8 }).with_bold(),
+        help: Style.color(.Rgb { r: 106u8, g: 159u8, b: 181u8 }).with_bold(),
+        link: Style.color(.Rgb { r: 92u8, g: 157u8, b: 255u8 }).with_underline(),
+        linum: Style.color(.Rgb { r: 130u8, g: 130u8, b: 140u8 }),
+        gutter: Style.color(.Rgb { r: 120u8, g: 120u8, b: 130u8 }),
+        code: Style.color(.Rgb { r: 255u8, g: 85u8, b: 85u8 }).with_bold(),
+        highlights: hl,
+    }
+}
+
+/// Uncolored style palette (no ANSI escape sequences).
+pub fn ThemeStyles.none() -> ThemeStyles {
+    let hl = Vec.with_capacity<Style>(1u64)
+    hl.push(Style.plain())
+    ThemeStyles {
+        error: Style.plain(),
+        warning: Style.plain(),
+        advice: Style.plain(),
+        help: Style.plain(),
+        link: Style.plain(),
+        linum: Style.plain(),
+        gutter: Style.plain(),
+        code: Style.plain(),
+        highlights: hl,
+    }
+}
+
+/// Complete visual theme for `GraphicalHandler`.
+@derive(Eq, Show)
+pub struct GraphicalTheme {
+    pub characters: ThemeCharacters,
+    pub styles: ThemeStyles,
+    pub links: bool = true,
+}
+
+/// Rounded Unicode box-drawing with 16-color ANSI styling.
+pub fn GraphicalTheme.unicode() -> GraphicalTheme {
+    GraphicalTheme {
+        characters: ThemeCharacters.unicode(),
+        styles: ThemeStyles.ansi(),
+        links: true,
+    }
+}
+
+/// Rounded Unicode box-drawing with 24-bit RGB styling.
+pub fn GraphicalTheme.rgb() -> GraphicalTheme {
+    GraphicalTheme {
+        characters: ThemeCharacters.unicode(),
+        styles: ThemeStyles.rgb(),
+        links: true,
+    }
+}
+
+/// Rounded Unicode box-drawing with no ANSI escape codes (ideal for snapshots/logs).
+pub fn GraphicalTheme.unicode_nocolor() -> GraphicalTheme {
+    GraphicalTheme {
+        characters: ThemeCharacters.unicode(),
+        styles: ThemeStyles.none(),
+        links: false,
+    }
+}
+
+/// ASCII box-drawing with 16-color ANSI styling.
+pub fn GraphicalTheme.ascii() -> GraphicalTheme {
+    GraphicalTheme {
+        characters: ThemeCharacters.ascii(),
+        styles: ThemeStyles.ansi(),
+        links: false,
+    }
+}
+
+/// ASCII box-drawing with no ANSI escape codes.
+pub fn GraphicalTheme.ascii_nocolor() -> GraphicalTheme {
+    GraphicalTheme {
+        characters: ThemeCharacters.ascii(),
+        styles: ThemeStyles.none(),
+        links: false,
+    }
+}
+
+/// Pick the rotating highlight style for label index `idx`.
+pub fn ThemeStyles.highlight(styles: ThemeStyles, idx: u64) -> Style {
+    if styles.highlights.is_empty() {
+        return Style.plain()
+    }
+    styles.highlights[idx % styles.highlights.len()]
+}

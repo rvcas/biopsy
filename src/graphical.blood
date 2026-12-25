@@ -1,0 +1,1084 @@
+namespace biopsy
+
+/// Configuration for miette-style graphical diagnostic rendering.
+@derive(Eq, Show)
+pub struct GraphicalHandler {
+    pub theme: GraphicalTheme = GraphicalTheme.unicode(),
+    pub width: u64 = 100u64,
+    pub context_lines: u64 = 2u64,
+    pub tab_width: u64 = 4u64,
+    pub cause_chain: bool = true,
+    pub footer_links: bool = true,
+}
+
+/// Create a graphical handler with the default Unicode + ANSI color theme.
+pub fn GraphicalHandler.new() -> GraphicalHandler {
+    GraphicalHandler {}
+}
+
+/// Create a graphical handler with a custom `GraphicalTheme`.
+pub fn GraphicalHandler.with_theme(theme: GraphicalTheme) -> GraphicalHandler {
+    GraphicalHandler { theme: theme.clone() }
+}
+
+/// Create a graphical handler with rounded Unicode box-drawing and no ANSI colors.
+pub fn GraphicalHandler.unicode_nocolor() -> GraphicalHandler {
+    GraphicalHandler { theme: GraphicalTheme.unicode_nocolor() }
+}
+
+/// Create a graphical handler with ASCII box-drawing and no ANSI colors.
+pub fn GraphicalHandler.ascii_nocolor() -> GraphicalHandler {
+    GraphicalHandler { theme: GraphicalTheme.ascii_nocolor() }
+}
+
+/// Set the target terminal width for word-wrapping messages and labels.
+pub fn GraphicalHandler.set_width(move h: GraphicalHandler, width: u64) -> GraphicalHandler {
+    h.width = if width < 20u64 { 20u64 } else { width }
+    h
+}
+
+/// Set the number of surrounding context lines shown before and after labeled lines.
+pub fn GraphicalHandler.set_context_lines(move h: GraphicalHandler, lines: u64) -> GraphicalHandler {
+    h.context_lines = lines
+    h
+}
+
+/// Set the visual tab stop width used to align underlines with tabbed source lines.
+pub fn GraphicalHandler.set_tab_width(move h: GraphicalHandler, tab_width: u64) -> GraphicalHandler {
+    h.tab_width = if tab_width == 0u64 { 1u64 } else { tab_width }
+    h
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers for layout, wrapping, and syntax highlighting
+// ---------------------------------------------------------------------------
+
+priv fn digit_count(n: u64) -> u64 {
+    if n < 10u64 { return 1u64 }
+    let v = n
+    let d: u64 = 0u64
+    while v > 0u64 {
+        v /= 10u64
+        d += 1u64
+    }
+    d
+}
+
+priv fn repeat_str(s: str, count: u64) -> str {
+    let out: str = ""
+    for _ in 0..count {
+        out.push(s)
+    }
+    out
+}
+
+priv fn pad_left(text: str, width: u64) -> str {
+    let len = utf8_char_count(text, 0u64, std.bytes.of_str(text).len())
+    if len >= width {
+        return text.clone()
+    }
+    let out = repeat_str(" ", width - len)
+    out.push(text)
+    out
+}
+
+/// Split `text` into lines, word-wrapping any line exceeding `max_cols` characters.
+priv fn wrap_text(text: str, max_cols: u64) -> Vec<str> {
+    let limit = if max_cols < 12u64 { 12u64 } else { max_cols }
+    let out = Vec.new<str>()
+    let bs = std.bytes.of_str(text)
+    let n = bs.len()
+    let pos: u64 = 0u64
+    if n == 0u64 {
+        out.push("")
+        return out
+    }
+    while pos <= n {
+        let line_start = pos
+        while pos < n && bs[pos] != 10u8 {
+            pos += 1u64
+        }
+        let line_end = pos
+        if line_end > line_start && bs[line_end - 1u64] == 13u8 {
+            line_end -= 1u64
+        }
+        let para = text[line_start..line_end].clone()
+        wrap_paragraph(para, limit, mut out)
+        if pos >= n {
+            break
+        }
+        pos += 1u64
+    }
+    out
+}
+
+priv fn wrap_paragraph(para: str, limit: u64, mut out: Vec<str>) {
+    let bs = std.bytes.of_str(para)
+    let n = bs.len()
+    if n == 0u64 {
+        out.push("")
+        return
+    }
+    let cur: str = ""
+    let cur_cols: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        // Skip leading spaces between words
+        while i < n && bs[i] == 32u8 {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let wstart = i
+        while i < n && bs[i] != 32u8 {
+            i += 1u64
+        }
+        let wend = i
+        let word = para[wstart..wend].clone()
+        let wcols = utf8_char_count(para, wstart, wend)
+        if cur_cols == 0u64 {
+            cur = word
+            cur_cols = wcols
+        } else if cur_cols + 1u64 + wcols <= limit {
+            cur.push(" ")
+            cur.push(word)
+            cur_cols += 1u64 + wcols
+        } else {
+            out.push(cur)
+            cur = word
+            cur_cols = wcols
+        }
+    }
+    if cur_cols > 0u64 {
+        out.push(cur)
+    } else {
+        out.push("")
+    }
+}
+
+/// Apply `HighlightSpan`s to a single source line while expanding tabs.
+priv fn style_source_line(
+    raw_line: str,
+    spans: [HighlightSpan],
+    tab_width: u64,
+    allow_color: bool,
+) -> str {
+    if !allow_color || spans.is_empty() {
+        return expand_tabs(raw_line, tab_width)
+    }
+    let bs = std.bytes.of_str(raw_line)
+    let n = bs.len()
+    // Build a per-byte style table (last/first non-plain span wins cleanly for short source lines).
+    let sorted = Vec.with_capacity<HighlightSpan>(spans.len())
+    for i in 0..spans.len() {
+        let sp = spans[i]
+        let lo = snap_utf8_down(raw_line, sp.start)
+        let hi = snap_utf8_down(raw_line, sp.end)
+        if hi > lo && hi <= n {
+            sorted.push(HighlightSpan { start: lo, end: hi, style: sp.style })
+        }
+    }
+    // Insertion sort by start offset
+    for i in 1..sorted.len() {
+        let key = sorted[i]
+        let j = i
+        while j > 0u64 && sorted[j - 1u64].start > key.start {
+            sorted[j] = sorted[j - 1u64]
+            j -= 1u64
+        }
+        sorted[j] = key
+    }
+
+    let out: str = ""
+    let tw = if tab_width == 0u64 { 1u64 } else { tab_width }
+    let cursor: u64 = 0u64
+    let col: u64 = 0u64
+    for i in 0..sorted.len() {
+        let sp = sorted[i]
+        if sp.start > cursor {
+            col = push_expanded_segment(mut out, raw_line, cursor, sp.start, col, tw, Style.plain())
+            cursor = sp.start
+        }
+        let seg_start = if sp.start > cursor { sp.start } else { cursor }
+        if sp.end > seg_start {
+            col = push_expanded_segment(mut out, raw_line, seg_start, sp.end, col, tw, sp.style)
+            cursor = sp.end
+        }
+    }
+    if cursor < n {
+        let _ = push_expanded_segment(mut out, raw_line, cursor, n, col, tw, Style.plain())
+    }
+    out
+}
+
+priv fn push_expanded_segment(
+    mut out: str,
+    raw_line: str,
+    start: u64,
+    end: u64,
+    col_in: u64,
+    tw: u64,
+    style: Style,
+) -> u64 {
+    let bs = std.bytes.of_str(raw_line)
+    let col = col_in
+    let plain = style.is_plain()
+    if !plain {
+        out.push(style.prefix())
+    }
+    let seg_start = start
+    let i = start
+    while i < end {
+        let b = bs[i]
+        if b == 9u8 {
+            if i > seg_start {
+                out.push(raw_line[seg_start..i])
+            }
+            let spaces = tw - (col % tw)
+            for _ in 0..spaces {
+                out.push(" ")
+            }
+            col += spaces
+            seg_start = i + 1u64
+        } else if (b & 0xC0u8) != 0x80u8 {
+            col += 1u64
+        }
+        i += 1u64
+    }
+    if seg_start < end {
+        out.push(raw_line[seg_start..end])
+    }
+    if !plain {
+        out.push("\x1b[0m")
+    }
+    col
+}
+
+/// Resolved label coordinates in a single `NamedSource`.
+priv struct ResolvedLabel {
+    priv start_line: u64,
+    priv end_line: u64,
+    priv start_col: u64,
+    priv end_col: u64,
+    priv label: Option<str>,
+    priv primary: bool,
+    priv color_idx: u64,
+    priv is_multiline: bool,
+}
+
+/// Visual cell for a single-line underline canvas.
+@derive(Copy)
+priv struct UnderlineCell {
+    priv kind: u8, // 0 = space, 1 = underline, 2 = anchor (underbar), 3 = uarrow
+    priv style: Style,
+    priv priority: u8, // higher wins
+}
+
+/// Active single-line label anchor waiting for connector rows.
+priv struct LineAnchor {
+    priv col: u64,
+    priv text: str,
+    priv style: Style,
+}
+
+priv fn severity_icon(chars: ThemeCharacters, sev: Severity) -> str {
+    match sev {
+        .Error => chars.error.clone()
+        .Warning => chars.warning.clone()
+        .Advice => chars.advice.clone()
+    }
+}
+
+priv fn severity_style(styles: ThemeStyles, sev: Severity) -> Style {
+    match sev {
+        .Error => styles.error
+        .Warning => styles.warning
+        .Advice => styles.advice
+    }
+}
+
+priv fn collect_causes(r: Report, mut out: Vec<str>) {
+    for i in 0..r.causes.len() {
+        out.push(r.causes[i].message.clone())
+        collect_causes(r.causes[i], mut out)
+    }
+}
+
+priv fn render_header(
+    h: GraphicalHandler,
+    r: Report,
+    indent: str,
+    mut out: str,
+) {
+    let chars = h.theme.characters
+    let styles = h.theme.styles
+    let sev_style = severity_style(styles, r.severity)
+    let icon = severity_icon(chars, r.severity)
+
+    // Code + optional URL line
+    match (r.code, r.url) {
+        (.Some(code), .Some(url)) => {
+            out.push(indent)
+            out.push("  ")
+            if h.theme.links && !styles.link.is_plain() {
+                out.push(sev_style.apply(code))
+                out.push(" ")
+                out.push(styles.link.apply(osc8_link(url, "(link)")))
+            } else {
+                out.push(sev_style.apply(code))
+                out.push(" (")
+                out.push(styles.link.apply(url))
+                out.push(")")
+            }
+            out.push("\n")
+        }
+        (.Some(code), .None) => {
+            out.push(indent)
+            out.push("  ")
+            out.push(sev_style.apply(code))
+            out.push("\n")
+        }
+        (.None, .Some(url)) => {
+            out.push(indent)
+            out.push("  ")
+            if h.theme.links && !styles.link.is_plain() {
+                out.push(styles.link.apply(osc8_link(url, url)))
+            } else {
+                out.push(styles.link.apply(url))
+            }
+            out.push("\n")
+        }
+        (.None, .None) => {}
+    }
+
+    // Headline message (wrapped)
+    let indent_cols = utf8_char_count(indent, 0u64, std.bytes.of_str(indent).len())
+    let avail = if h.width > indent_cols + 6u64 { h.width - indent_cols - 6u64 } else { 20u64 }
+    let msg_lines = wrap_text(r.message, avail)
+
+    let causes = Vec.new<str>()
+    if h.cause_chain {
+        collect_causes(r, mut causes)
+    }
+
+    for i in 0..msg_lines.len() {
+        out.push(indent)
+        out.push("  ")
+        if i == 0u64 {
+            out.push(sev_style.apply(icon))
+            out.push(" ")
+        } else if !causes.is_empty() {
+            out.push(sev_style.apply(chars.vbar))
+            out.push(" ")
+        } else {
+            out.push("  ")
+        }
+        out.push(msg_lines[i])
+        out.push("\n")
+    }
+
+    // Cause chain tree (├─▶ ... / ╰─▶ ...)
+    for ci in 0..causes.len() {
+        let is_last = ci + 1u64 == causes.len()
+        let clines = wrap_text(causes[ci], avail)
+        for li in 0..clines.len() {
+            out.push(indent)
+            out.push("  ")
+            if li == 0u64 {
+                let branch = if is_last { chars.lbot } else { chars.lcross }
+                let leader = "${branch}${chars.hbar}${chars.rarrow}"
+                out.push(sev_style.apply(leader))
+                out.push(" ")
+            } else {
+                if is_last {
+                    out.push("    ")
+                } else {
+                    out.push(sev_style.apply(chars.vbar))
+                    out.push("   ")
+                }
+            }
+            out.push(clines[li])
+            out.push("\n")
+        }
+    }
+}
+
+/// Group labels by `source_id`, putting the source containing the first primary label first.
+priv fn collect_source_order(r: Report) -> Vec<u32> {
+    let order = Vec.new<u32>()
+    // Primary label's source goes first
+    for i in 0..r.labels.len() {
+        if r.labels[i].primary {
+            let sid = r.labels[i].source_id
+            if !contains_u32(order, sid) {
+                order.push(sid)
+            }
+        }
+    }
+    for i in 0..r.labels.len() {
+        let sid = r.labels[i].source_id
+        if !contains_u32(order, sid) {
+            order.push(sid)
+        }
+    }
+    order
+}
+
+priv fn contains_u32(xs: [u32], val: u32) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == val {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_u64(xs: [u64], val: u64) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == val {
+            return true
+        }
+    }
+    false
+}
+
+priv fn resolve_labels_for_source(
+    r: Report,
+    src: NamedSource,
+    source_id: u32,
+    tab_width: u64,
+) -> Vec<ResolvedLabel> {
+    let text_len = src.byte_len()
+    let out = Vec.new<ResolvedLabel>()
+    let next_secondary_color: u64 = 1u64
+    for i in 0..r.labels.len() {
+        let lbl = r.labels[i]
+        if lbl.source_id != source_id {
+            continue
+        }
+        let raw_start = if lbl.span.offset > text_len { text_len } else { lbl.span.offset }
+        let raw_end = if lbl.span.end() > text_len { text_len } else { lbl.span.end() }
+        let start_off = snap_utf8_down(src.text, raw_start)
+        let end_off = snap_utf8_up(src.text, raw_end)
+        let start_line = src.line_index_at(start_off)
+        // If span ends right on a newline boundary after >0 chars, keep end on previous line
+        let eff_end = if end_off > start_off { end_off - 1u64 } else { start_off }
+        let end_line = src.line_index_at(eff_end)
+
+        let (s_line_start, s_line_end) = src.line_byte_bounds(start_line)
+        let s_line_text = src.line_text(start_line)
+        let s_rel = if start_off > s_line_start { start_off - s_line_start } else { 0u64 }
+        let start_col = visual_col_in_line(s_line_text, s_rel, tab_width)
+
+        let end_col = if start_line == end_line {
+            let clamped_end = if end_off > s_line_end { s_line_end } else { end_off }
+            let e_rel = if clamped_end > s_line_start { clamped_end - s_line_start } else { 0u64 }
+            let ec = visual_col_in_line(s_line_text, e_rel, tab_width)
+            if ec <= start_col { start_col + 1u64 } else { ec }
+        } else {
+            let (e_line_start, e_line_end) = src.line_byte_bounds(end_line)
+            let e_line_text = src.line_text(end_line)
+            let clamped_end = if end_off > e_line_end { e_line_end } else { end_off }
+            let e_rel = if clamped_end > e_line_start { clamped_end - e_line_start } else { 0u64 }
+            visual_col_in_line(e_line_text, e_rel, tab_width)
+        }
+
+        let color_idx = if lbl.primary {
+            0u64
+        } else {
+            let c = next_secondary_color
+            next_secondary_color += 1u64
+            c
+        }
+
+        out.push(ResolvedLabel {
+            start_line,
+            end_line,
+            start_col,
+            end_col,
+            label: lbl.label.clone(),
+            primary: lbl.primary,
+            color_idx,
+            is_multiline: end_line > start_line,
+        })
+    }
+    out
+}
+
+priv fn compute_visible_lines(
+    resolved: [ResolvedLabel],
+    total_lines: u64,
+    context_lines: u64,
+) -> Vec<u64> {
+    let lines = Vec.new<u64>()
+    let max_idx = if total_lines > 0u64 { total_lines - 1u64 } else { 0u64 }
+    let max_span_no_elide = context_lines * 2u64 + 5u64
+
+    for i in 0..resolved.len() {
+        let rl = resolved[i]
+        let lo = if rl.start_line > context_lines { rl.start_line - context_lines } else { 0u64 }
+        let hi = if rl.end_line + context_lines <= max_idx { rl.end_line + context_lines } else { max_idx }
+
+        if rl.is_multiline && (rl.end_line - rl.start_line) > max_span_no_elide {
+            // Keep start + context and end + context; elide long middle
+            let start_hi = if rl.start_line + context_lines <= max_idx { rl.start_line + context_lines } else { max_idx }
+            let end_lo = if rl.end_line > context_lines { rl.end_line - context_lines } else { 0u64 }
+            for l in lo..=start_hi {
+                if !contains_u64(lines, l) { lines.push(l) }
+            }
+            for l in end_lo..=hi {
+                if !contains_u64(lines, l) { lines.push(l) }
+            }
+        } else {
+            for l in lo..=hi {
+                if !contains_u64(lines, l) { lines.push(l) }
+            }
+        }
+    }
+
+    // Sort ascending (insertion sort)
+    for i in 1..lines.len() {
+        let key = lines[i]
+        let j = i
+        while j > 0u64 && lines[j - 1u64] > key {
+            lines[j] = lines[j - 1u64]
+            j -= 1u64
+        }
+        lines[j] = key
+    }
+    lines
+}
+
+priv fn label_style(styles: ThemeStyles, sev: Severity, rl: ResolvedLabel) -> Style {
+    if rl.primary {
+        let sev_s = severity_style(styles, sev)
+        if !sev_s.is_plain() {
+            return sev_s
+        }
+    }
+    styles.highlight(rl.color_idx)
+}
+
+/// Render the multi-line rail prefix for a source line or underline row.
+priv fn render_multiline_rails(
+    chars: ThemeCharacters,
+    styles: ThemeStyles,
+    sev: Severity,
+    ml_labels: [ResolvedLabel],
+    line_idx: u64,
+    is_source_row: bool,
+    mut out: str,
+) {
+    if ml_labels.is_empty() {
+        return
+    }
+    // Check if any multi-line label starts or ends on this source row
+    let has_arrow_here = if is_source_row {
+        for k in 0..ml_labels.len() {
+            if ml_labels[k].start_line == line_idx || ml_labels[k].end_line == line_idx {
+                break true
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+
+    for k in 0..ml_labels.len() {
+        let ml = ml_labels[k]
+        let st = label_style(styles, sev, ml)
+        if is_source_row && line_idx == ml.start_line {
+            out.push(st.apply("${chars.ltop}${chars.hbar}"))
+        } else if is_source_row && line_idx == ml.end_line {
+            let glyph = match ml.label {
+                .Some(_) => chars.lcross
+                .None => chars.lbot
+            }
+            out.push(st.apply("${glyph}${chars.hbar}"))
+        } else if line_idx > ml.start_line && line_idx < ml.end_line {
+            out.push(st.apply(chars.vbar))
+            out.push(" ")
+        } else if !is_source_row && line_idx == ml.start_line {
+            out.push(st.apply(chars.vbar))
+            out.push(" ")
+        } else if !is_source_row && line_idx == ml.end_line && (ml.label is .Some(_)) {
+            out.push(st.apply(chars.vbar))
+            out.push(" ")
+        } else {
+            out.push("  ")
+        }
+    }
+    if is_source_row {
+        if has_arrow_here {
+            // Find the innermost arrow's style
+            let arrow_style = Style.plain()
+            for k in 0..ml_labels.len() {
+                if ml_labels[k].start_line == line_idx || ml_labels[k].end_line == line_idx {
+                    arrow_style = label_style(styles, sev, ml_labels[k])
+                }
+            }
+            out.push(arrow_style.apply(chars.rarrow))
+            out.push(" ")
+        } else {
+            out.push("  ")
+        }
+    } else {
+        out.push("  ")
+    }
+}
+
+priv fn render_multiline_end_labels(
+    h: GraphicalHandler,
+    sev: Severity,
+    ml_labels: [ResolvedLabel],
+    line_idx: u64,
+    indent: str,
+    linum_width: u64,
+    mut out: str,
+) {
+    let chars = h.theme.characters
+    let styles = h.theme.styles
+    let blank_gutter = repeat_str(" ", linum_width)
+
+    for k in 0..ml_labels.len() {
+        let ml = ml_labels[k]
+        if ml.end_line != line_idx {
+            continue
+        }
+        let Option.Some(text) = ml.label else { continue }
+        let st = label_style(styles, sev, ml)
+        let prefix_cols = utf8_char_count(indent, 0u64, std.bytes.of_str(indent).len()) + linum_width + 4u64 + ml_labels.len() * 2u64 + 4u64
+        let avail = if h.width > prefix_cols + 12u64 { h.width - prefix_cols } else { 20u64 }
+        let wrapped = wrap_text(text, avail)
+
+        for wi in 0..wrapped.len() {
+            out.push(indent)
+            out.push(" ")
+            out.push(blank_gutter)
+            out.push(" ")
+            out.push(styles.gutter.apply(chars.vbar))
+            out.push(" ")
+            for j in 0..ml_labels.len() {
+                let other = ml_labels[j]
+                let ost = label_style(styles, sev, other)
+                if j < k {
+                    if line_idx >= other.start_line && line_idx < other.end_line {
+                        out.push(ost.apply(chars.vbar))
+                        out.push(" ")
+                    } else {
+                        out.push("  ")
+                    }
+                } else if j == k {
+                    if wi == 0u64 {
+                        out.push(st.apply("${chars.lbot}${chars.hbar}"))
+                    } else {
+                        out.push("  ")
+                    }
+                } else {
+                    if wi == 0u64 {
+                        out.push(st.apply("${chars.hbar}${chars.hbar}"))
+                    } else if line_idx >= other.start_line && line_idx < other.end_line {
+                        out.push(ost.apply(chars.vbar))
+                        out.push(" ")
+                    } else {
+                        out.push("  ")
+                    }
+                }
+            }
+            if wi == 0u64 {
+                out.push(st.apply(chars.hbar))
+                out.push(" ")
+                out.push(st.apply(wrapped[wi]))
+            } else {
+                out.push("  ")
+                out.push(st.apply(wrapped[wi]))
+            }
+            out.push("\n")
+        }
+    }
+}
+
+priv fn render_single_line_labels(
+    h: GraphicalHandler,
+    sev: Severity,
+    line_labels: [ResolvedLabel],
+    ml_labels: [ResolvedLabel],
+    line_idx: u64,
+    indent: str,
+    linum_width: u64,
+    mut out: str,
+) {
+    if line_labels.is_empty() {
+        return
+    }
+    let chars = h.theme.characters
+    let styles = h.theme.styles
+    let blank_gutter = repeat_str(" ", linum_width)
+
+    // Sort labels on this line by (start_col, end_col)
+    let sorted = Vec.with_capacity<ResolvedLabel>(line_labels.len())
+    for i in 0..line_labels.len() {
+        sorted.push(line_labels[i].clone())
+    }
+    for i in 1..sorted.len() {
+        let key = sorted[i].clone()
+        let j = i
+        while j > 0u64 && (sorted[j - 1u64].start_col > key.start_col
+            || (sorted[j - 1u64].start_col == key.start_col && sorted[j - 1u64].end_col > key.end_col))
+        {
+            sorted[j] = sorted[j - 1u64].clone()
+            j -= 1u64
+        }
+        sorted[j] = key
+    }
+
+    // Determine canvas width
+    let max_col: u64 = 0u64
+    for i in 0..sorted.len() {
+        if sorted[i].end_col > max_col {
+            max_col = sorted[i].end_col
+        }
+    }
+    if max_col == 0u64 {
+        max_col = 1u64
+    }
+
+    let cells = Vec.with_capacity<UnderlineCell>(max_col)
+    for _ in 0..max_col {
+        cells.push(UnderlineCell { kind: 0u8, style: Style.plain(), priority: 0u8 })
+    }
+
+    // Compute anchor columns for labeled spans and fill underline canvas
+    let anchors = Vec.new<LineAnchor>()
+    for i in 0..sorted.len() {
+        let rl = sorted[i]
+        let st = label_style(styles, sev, rl)
+        let prio: u8 = if rl.primary { 2u8 } else { 1u8 }
+        let span_w = if rl.end_col > rl.start_col { rl.end_col - rl.start_col } else { 1u64 }
+        let has_text = rl.label is .Some(_)
+
+        if span_w == 1u64 {
+            let c = rl.start_col
+            if c < max_col && prio >= cells[c].priority {
+                cells[c] = UnderlineCell { kind: 3u8, style: st, priority: prio + 2u8 }
+            }
+            if has_text {
+                let Option.Some(txt) = rl.label else { continue }
+                let anchor_col = c
+                while anchor_col_taken(anchors, anchor_col) {
+                    anchor_col += 1u64
+                }
+                anchors.push(LineAnchor { col: anchor_col, text: txt.clone(), style: st })
+            }
+        } else {
+            for c in rl.start_col..rl.end_col {
+                if c < max_col && prio >= cells[c].priority {
+                    cells[c] = UnderlineCell { kind: 1u8, style: st, priority: prio }
+                }
+            }
+            if has_text {
+                let Option.Some(txt) = rl.label else { continue }
+                let mid = rl.start_col + (span_w - 1u64) / 2u64
+                let anchor_col = mid
+                while anchor_col_taken(anchors, anchor_col) && anchor_col + 1u64 < rl.end_col {
+                    anchor_col += 1u64
+                }
+                if anchor_col < max_col {
+                    cells[anchor_col] = UnderlineCell { kind: 2u8, style: st, priority: prio + 2u8 }
+                }
+                anchors.push(LineAnchor { col: anchor_col, text: txt.clone(), style: st })
+            }
+        }
+    }
+
+    // Emit the underline row
+    out.push(indent)
+    out.push(" ")
+    out.push(blank_gutter)
+    out.push(" ")
+    out.push(styles.gutter.apply(chars.vbar))
+    out.push(" ")
+    render_multiline_rails(chars, styles, sev, ml_labels, line_idx, false, mut out)
+
+    let last_nonempty: u64 = 0u64
+    for c in 0..max_col {
+        if cells[c].kind != 0u8 {
+            last_nonempty = c + 1u64
+        }
+    }
+    for c in 0..last_nonempty {
+        let cell = cells[c]
+        if cell.kind == 0u8 {
+            out.push(" ")
+        } else if cell.kind == 1u8 {
+            out.push(cell.style.apply(chars.underline))
+        } else if cell.kind == 2u8 {
+            out.push(cell.style.apply(chars.underbar))
+        } else {
+            out.push(cell.style.apply(chars.uarrow))
+        }
+    }
+    out.push("\n")
+
+    // Sort anchors left-to-right by column, then emit connector rows right-to-left
+    for i in 1..anchors.len() {
+        let key = anchors[i].clone()
+        let j = i
+        while j > 0u64 && anchors[j - 1u64].col > key.col {
+            anchors[j] = anchors[j - 1u64].clone()
+            j -= 1u64
+        }
+        anchors[j] = key
+    }
+
+    let k = anchors.len()
+    while k > 0u64 {
+        k -= 1u64
+        let anc = anchors[k]
+        let base_cols = utf8_char_count(indent, 0u64, std.bytes.of_str(indent).len()) + linum_width + 4u64
+            + (if ml_labels.is_empty() { 0u64 } else { ml_labels.len() * 2u64 + 2u64 })
+            + anc.col + 4u64
+        let avail = if h.width > base_cols + 12u64 { h.width - base_cols } else { 20u64 }
+        let wrapped = wrap_text(anc.text, avail)
+
+        for wi in 0..wrapped.len() {
+            out.push(indent)
+            out.push(" ")
+            out.push(blank_gutter)
+            out.push(" ")
+            out.push(styles.gutter.apply(chars.vbar))
+            out.push(" ")
+            render_multiline_rails(chars, styles, sev, ml_labels, line_idx, false, mut out)
+
+            // Draw vertical bars for remaining leftward anchors (0..k)
+            let cur_col: u64 = 0u64
+            for left_i in 0..k {
+                let target_col = anchors[left_i].col
+                if target_col > cur_col {
+                    out.push(repeat_str(" ", target_col - cur_col))
+                    cur_col = target_col
+                }
+                if target_col == cur_col {
+                    out.push(anchors[left_i].style.apply(chars.vbar))
+                    cur_col += 1u64
+                }
+            }
+            if anc.col > cur_col {
+                out.push(repeat_str(" ", anc.col - cur_col))
+            }
+            if wi == 0u64 {
+                out.push(anc.style.apply("${chars.lbot}${chars.hbar}${chars.hbar}"))
+                out.push(" ")
+                out.push(anc.style.apply(wrapped[wi]))
+            } else {
+                out.push("    ")
+                out.push(anc.style.apply(wrapped[wi]))
+            }
+            out.push("\n")
+        }
+    }
+}
+
+priv fn anchor_col_taken(anchors: [LineAnchor], col: u64) -> bool {
+    for i in 0..anchors.len() {
+        if anchors[i].col == col {
+            return true
+        }
+    }
+    false
+}
+
+priv fn render_source_block<H: Highlighter>(
+    h: GraphicalHandler,
+    r: Report,
+    src: NamedSource,
+    source_id: u32,
+    hl: H,
+    indent: str,
+    mut out: str,
+) {
+    let chars = h.theme.characters
+    let styles = h.theme.styles
+    let resolved = resolve_labels_for_source(r, src, source_id, h.tab_width)
+    if resolved.is_empty() {
+        return
+    }
+
+    // Header location from primary label (or first label)
+    let hdr_line: u64 = resolved[0].start_line + 1u64
+    let hdr_col: u64 = resolved[0].start_col + 1u64
+    for i in 0..resolved.len() {
+        if resolved[i].primary {
+            hdr_line = resolved[i].start_line + 1u64
+            hdr_col = resolved[i].start_col + 1u64
+            break
+        }
+    }
+
+    let visible = compute_visible_lines(resolved, src.line_count(), h.context_lines)
+    if visible.is_empty() {
+        return
+    }
+    let max_line_num = visible[visible.len() - 1u64] + 1u64
+    let linum_width = digit_count(max_line_num)
+    if linum_width < 2u64 {
+        linum_width = 2u64
+    }
+    let blank_gutter = repeat_str(" ", linum_width)
+
+    // Separate multi-line labels for the left rail
+    let ml_labels = Vec.new<ResolvedLabel>()
+    for i in 0..resolved.len() {
+        if resolved[i].is_multiline {
+            ml_labels.push(resolved[i].clone())
+        }
+    }
+
+    // Top border: `   ╭─[file.nash:12:5]`
+    out.push(indent)
+    out.push(" ")
+    out.push(blank_gutter)
+    out.push(" ")
+    out.push(styles.gutter.apply("${chars.ltop}${chars.hbar}${chars.lbox}"))
+    let loc = "${src.name}:${std.text.show(hdr_line)}:${std.text.show(hdr_col)}"
+    out.push(loc)
+    out.push(styles.gutter.apply(chars.rbox))
+    out.push("\n")
+
+    let allow_color = !styles.error.is_plain() || !styles.gutter.is_plain()
+    let prev_line: Option<u64> = Option.None
+
+    for vi in 0..visible.len() {
+        let line_idx = visible[vi]
+        match prev_line {
+            .Some(pl) if line_idx > pl + 1u64 => {
+                // Gap separator row
+                out.push(indent)
+                out.push(" ")
+                out.push(blank_gutter)
+                out.push(" ")
+                out.push(styles.gutter.apply(chars.vbar_break))
+                if !ml_labels.is_empty() {
+                    out.push(" ")
+                    for k in 0..ml_labels.len() {
+                        let ml = ml_labels[k]
+                        if line_idx > ml.start_line && pl < ml.end_line {
+                            let st = label_style(styles, r.severity, ml)
+                            out.push(st.apply(chars.vbar_break))
+                            out.push(" ")
+                        } else {
+                            out.push("  ")
+                        }
+                    }
+                }
+                out.push("\n")
+            }
+            _ => {}
+        }
+        prev_line = Option.Some(line_idx)
+
+        // Source code row
+        let raw_line = src.line_text(line_idx)
+        let hl_spans = H.highlight_line(hl, src.language, raw_line)
+        let styled_line = style_source_line(raw_line, hl_spans, h.tab_width, allow_color)
+
+        out.push(indent)
+        out.push(" ")
+        out.push(styles.linum.apply(pad_left(std.text.show(line_idx + 1u64), linum_width)))
+        out.push(" ")
+        out.push(styles.gutter.apply(chars.vbar))
+        out.push(" ")
+        render_multiline_rails(chars, styles, r.severity, ml_labels, line_idx, true, mut out)
+        out.push(styled_line)
+        out.push("\n")
+
+        // Single-line labels on this line
+        let line_labels = Vec.new<ResolvedLabel>()
+        for i in 0..resolved.len() {
+            if !resolved[i].is_multiline && resolved[i].start_line == line_idx {
+                line_labels.push(resolved[i].clone())
+            }
+        }
+        render_single_line_labels(h, r.severity, line_labels, ml_labels, line_idx, indent, linum_width, mut out)
+
+        // Multi-line end labels finishing on this line
+        render_multiline_end_labels(h, r.severity, ml_labels, line_idx, indent, linum_width, mut out)
+    }
+
+    // Bottom border: `   ╰────`
+    out.push(indent)
+    out.push(" ")
+    out.push(blank_gutter)
+    out.push(" ")
+    out.push(styles.gutter.apply("${chars.lbot}${repeat_str(chars.hbar, 4u64)}"))
+    out.push("\n")
+}
+
+priv fn render_help(h: GraphicalHandler, help: str, indent: str, mut out: str) {
+    let styles = h.theme.styles
+    let indent_cols = utf8_char_count(indent, 0u64, std.bytes.of_str(indent).len())
+    let avail = if h.width > indent_cols + 10u64 { h.width - indent_cols - 10u64 } else { 20u64 }
+    let lines = wrap_text(help, avail)
+    for i in 0..lines.len() {
+        out.push(indent)
+        if i == 0u64 {
+            out.push("  ")
+            out.push(styles.help.apply("help"))
+            out.push(": ")
+        } else {
+            out.push("        ")
+        }
+        out.push(lines[i])
+        out.push("\n")
+    }
+}
+
+priv fn render_report_inner<H: Highlighter>(
+    h: GraphicalHandler,
+    r: Report,
+    hl: H,
+    indent: str,
+    mut out: str,
+) {
+    render_header(h, r, indent, mut out)
+
+    let order = collect_source_order(r)
+    for i in 0..order.len() {
+        let sid = order[i]
+        match r.sources.get(sid) {
+            .Some(src) => render_source_block<H>(h, r, src, sid, hl, indent, mut out)
+            .None => {}
+        }
+    }
+
+    match r.help {
+        .Some(help) if help != "" => render_help(h, help, indent, mut out)
+        _ => {}
+    }
+
+    // Related diagnostics rendered underneath
+    for i in 0..r.related.len() {
+        out.push("\n")
+        let rel_indent = "${indent}  "
+        render_report_inner<H>(h, r.related[i], hl, rel_indent, mut out)
+    }
+}
+
+/// Render any `Diagnostic` as a formatted graphical string (without syntax highlighting).
+pub fn GraphicalHandler.render<D: Diagnostic>(h: GraphicalHandler, diag: D) -> str {
+    h.render_with_highlighter<D, NoHighlight>(diag, NoHighlight {})
+}
+
+/// Render any `Diagnostic` as a formatted graphical string with a custom `Highlighter`.
+pub fn GraphicalHandler.render_with_highlighter<D: Diagnostic, H: Highlighter>(
+    h: GraphicalHandler,
+    diag: D,
+    hl: H,
+) -> str {
+    let report = D.diagnostic(diag)
+    let out: str = ""
+    render_report_inner<H>(h, report, hl, "", mut out)
+    out
+}

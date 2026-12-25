@@ -1,0 +1,864 @@
+/// Compile-time `@derive(biopsy.Diagnostic)` deriver and runtime helpers.
+///
+/// Generated code calls helpers in `biopsy.internal`; callers should use `biopsy.*` directly.
+namespace biopsy.internal
+
+/// Compile-time attribute schema validated by Blood for `@biopsy.Diagnostic(...)`.
+pub struct DiagnosticAttrs {
+    // Type or variant level
+    pub message: str = "",
+    pub code: str = "",
+    pub severity: biopsy.Severity = .Error,
+    pub help: str = "",
+    pub url: str = "",
+    pub transparent: bool = false,
+
+    // Field level
+    pub label: str = "",
+    pub primary: bool = false,
+    pub labels: bool = false,
+    pub source_code: bool = false,
+    pub cause: bool = false,
+    pub related: bool = false,
+    pub code_field: bool = false,
+    pub help_field: bool = false,
+    pub url_field: bool = false,
+    pub severity_field: bool = false,
+}
+
+// ---------------------------------------------------------------------------
+// Runtime helpers called by `@derive(biopsy.Diagnostic)` expansions
+// ---------------------------------------------------------------------------
+
+pub fn new_report(severity: biopsy.Severity, message: str) -> biopsy.Report {
+    biopsy.Report.new(severity, message)
+}
+
+pub fn set_code(mut r: biopsy.Report, code: str) {
+    if code != "" {
+        r.code = Option.Some(code.clone())
+    }
+}
+
+pub fn set_code_opt(mut r: biopsy.Report, code: Option<str>) {
+    match code {
+        .Some(c) => {
+            if c != "" {
+                r.code = Option.Some(c.clone())
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn set_help(mut r: biopsy.Report, help: str) {
+    if help != "" {
+        r.help = Option.Some(help.clone())
+    }
+}
+
+pub fn set_help_opt(mut r: biopsy.Report, help: Option<str>) {
+    match help {
+        .Some(h) => {
+            if h != "" {
+                r.help = Option.Some(h.clone())
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn set_url(mut r: biopsy.Report, url: str) {
+    if url != "" {
+        r.url = Option.Some(url.clone())
+    }
+}
+
+pub fn set_url_opt(mut r: biopsy.Report, url: Option<str>) {
+    match url {
+        .Some(u) => {
+            if u != "" {
+                r.url = Option.Some(u.clone())
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn set_severity(mut r: biopsy.Report, severity: biopsy.Severity) {
+    r.severity = severity
+}
+
+pub fn set_source_named(mut r: biopsy.Report, src: biopsy.NamedSource) {
+    r.sources = biopsy.SourceMap.from_single(src)
+}
+
+pub fn set_source_named_opt(mut r: biopsy.Report, src: Option<biopsy.NamedSource>) {
+    match src {
+        .Some(s) => {
+            r.sources = biopsy.SourceMap.from_single(s)
+        }
+        .None => {}
+    }
+}
+
+pub fn set_source_map(mut r: biopsy.Report, map: biopsy.SourceMap) {
+    r.sources = map.clone()
+}
+
+pub fn set_source_str(mut r: biopsy.Report, text: str) {
+    r.sources = biopsy.SourceMap.from_single(biopsy.NamedSource.new("<input>", text))
+}
+
+pub fn push_span_label(mut r: biopsy.Report, span: biopsy.SourceSpan, label: str, primary: bool) {
+    let lbl = if label == "" { Option<str>.None } else { Option.Some(label.clone()) }
+    r.labels.push(biopsy.LabeledSpan.new(span, lbl, primary))
+}
+
+pub fn push_span_label_opt(mut r: biopsy.Report, span: Option<biopsy.SourceSpan>, label: str, primary: bool) {
+    match span {
+        .Some(sp) => push_span_label(mut r, sp, label, primary)
+        .None => {}
+    }
+}
+
+pub fn push_labeled_span(mut r: biopsy.Report, l: biopsy.LabeledSpan, override_label: str, force_primary: bool) {
+    let lbl = if override_label != "" {
+        Option.Some(override_label.clone())
+    } else {
+        l.label.clone()
+    }
+    let is_primary = force_primary || l.primary
+    r.labels.push(biopsy.LabeledSpan {
+        span: l.span,
+        label: lbl,
+        primary: is_primary,
+        source_id: l.source_id,
+    })
+}
+
+pub fn push_labeled_span_opt(mut r: biopsy.Report, l: Option<biopsy.LabeledSpan>, override_label: str, force_primary: bool) {
+    match l {
+        .Some(item) => push_labeled_span(mut r, item, override_label, force_primary)
+        .None => {}
+    }
+}
+
+pub fn push_labeled_spans(mut r: biopsy.Report, ls: Vec<biopsy.LabeledSpan>) {
+    for i in 0..ls.len() {
+        r.labels.push(ls[i].clone())
+    }
+}
+
+pub fn push_cause_diag<T: biopsy.Diagnostic>(mut r: biopsy.Report, c: T) {
+    r.causes.push(T.diagnostic(c))
+}
+
+pub fn push_cause_diag_opt<T: biopsy.Diagnostic>(mut r: biopsy.Report, c: Option<T>) {
+    match c {
+        .Some(inner) => r.causes.push(T.diagnostic(inner))
+        .None => {}
+    }
+}
+
+pub fn push_related_diag<T: biopsy.Diagnostic>(mut r: biopsy.Report, rs: Vec<T>) {
+    for i in 0..rs.len() {
+        r.related.push(T.diagnostic(rs[i]))
+    }
+}
+
+pub fn to_report_transparent<T: biopsy.Diagnostic>(inner: T) -> biopsy.Report {
+    T.diagnostic(inner)
+}
+
+pub fn str_buf_new() -> str {
+    ""
+}
+
+pub fn str_buf_push_str(mut s: str, part: str) {
+    s.push(part)
+}
+
+pub fn str_buf_push_show<T: std.Show>(mut s: str, val: T) {
+    s.push(std.text.show(val))
+}
+
+// ---------------------------------------------------------------------------
+// Compile-time deriver implementation
+// ---------------------------------------------------------------------------
+
+priv struct DiagUses {
+    priv report_def: std.meta.Def,
+    priv severity_def: std.meta.Def,
+    priv new_report_fn: std.meta.Def,
+    priv set_code_fn: std.meta.Def,
+    priv set_code_opt_fn: std.meta.Def,
+    priv set_help_fn: std.meta.Def,
+    priv set_help_opt_fn: std.meta.Def,
+    priv set_url_fn: std.meta.Def,
+    priv set_url_opt_fn: std.meta.Def,
+    priv set_severity_fn: std.meta.Def,
+    priv set_source_named_fn: std.meta.Def,
+    priv set_source_named_opt_fn: std.meta.Def,
+    priv set_source_map_fn: std.meta.Def,
+    priv set_source_str_fn: std.meta.Def,
+    priv push_span_label_fn: std.meta.Def,
+    priv push_span_label_opt_fn: std.meta.Def,
+    priv push_labeled_span_fn: std.meta.Def,
+    priv push_labeled_span_opt_fn: std.meta.Def,
+    priv push_labeled_spans_fn: std.meta.Def,
+    priv push_cause_diag_fn: std.meta.Def,
+    priv push_cause_diag_opt_fn: std.meta.Def,
+    priv push_related_diag_fn: std.meta.Def,
+    priv to_report_transparent_fn: std.meta.Def,
+    priv str_buf_new_fn: std.meta.Def,
+    priv str_buf_push_str_fn: std.meta.Def,
+    priv str_buf_push_show_fn: std.meta.Def,
+}
+
+priv fn load_uses(s: std.meta.Schema) -> DiagUses fails { std.meta.Refused } {
+    DiagUses {
+        report_def: std.meta.declared_use(s, "biopsy.Report")?,
+        severity_def: std.meta.declared_use(s, "biopsy.Severity")?,
+        new_report_fn: std.meta.declared_use(s, "biopsy.internal.new_report")?,
+        set_code_fn: std.meta.declared_use(s, "biopsy.internal.set_code")?,
+        set_code_opt_fn: std.meta.declared_use(s, "biopsy.internal.set_code_opt")?,
+        set_help_fn: std.meta.declared_use(s, "biopsy.internal.set_help")?,
+        set_help_opt_fn: std.meta.declared_use(s, "biopsy.internal.set_help_opt")?,
+        set_url_fn: std.meta.declared_use(s, "biopsy.internal.set_url")?,
+        set_url_opt_fn: std.meta.declared_use(s, "biopsy.internal.set_url_opt")?,
+        set_severity_fn: std.meta.declared_use(s, "biopsy.internal.set_severity")?,
+        set_source_named_fn: std.meta.declared_use(s, "biopsy.internal.set_source_named")?,
+        set_source_named_opt_fn: std.meta.declared_use(s, "biopsy.internal.set_source_named_opt")?,
+        set_source_map_fn: std.meta.declared_use(s, "biopsy.internal.set_source_map")?,
+        set_source_str_fn: std.meta.declared_use(s, "biopsy.internal.set_source_str")?,
+        push_span_label_fn: std.meta.declared_use(s, "biopsy.internal.push_span_label")?,
+        push_span_label_opt_fn: std.meta.declared_use(s, "biopsy.internal.push_span_label_opt")?,
+        push_labeled_span_fn: std.meta.declared_use(s, "biopsy.internal.push_labeled_span")?,
+        push_labeled_span_opt_fn: std.meta.declared_use(s, "biopsy.internal.push_labeled_span_opt")?,
+        push_labeled_spans_fn: std.meta.declared_use(s, "biopsy.internal.push_labeled_spans")?,
+        push_cause_diag_fn: std.meta.declared_use(s, "biopsy.internal.push_cause_diag")?,
+        push_cause_diag_opt_fn: std.meta.declared_use(s, "biopsy.internal.push_cause_diag_opt")?,
+        push_related_diag_fn: std.meta.declared_use(s, "biopsy.internal.push_related_diag")?,
+        to_report_transparent_fn: std.meta.declared_use(s, "biopsy.internal.to_report_transparent")?,
+        str_buf_new_fn: std.meta.declared_use(s, "biopsy.internal.str_buf_new")?,
+        str_buf_push_str_fn: std.meta.declared_use(s, "biopsy.internal.str_buf_push_str")?,
+        str_buf_push_show_fn: std.meta.declared_use(s, "biopsy.internal.str_buf_push_show")?,
+    }
+}
+
+priv fn refuse(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+/// First non-empty trimmed line of a doc comment, or `""` if none.
+priv fn first_doc_line(doc: str) -> str {
+    let bs = std.bytes.of_str(doc)
+    let n = bs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let line_start = i
+        while i < n && bs[i] != 10u8 {
+            i += 1u64
+        }
+        let line_end = i
+        if i < n && bs[i] == 10u8 {
+            i += 1u64
+        }
+        while line_start < line_end && (bs[line_start] == 32u8 || bs[line_start] == 9u8 || bs[line_start] == 13u8) {
+            line_start += 1u64
+        }
+        while line_end > line_start && (bs[line_end - 1u64] == 32u8 || bs[line_end - 1u64] == 9u8 || bs[line_end - 1u64] == 13u8) {
+            line_end -= 1u64
+        }
+        if line_end > line_start {
+            return doc[line_start..line_end].clone()
+        }
+    }
+    ""
+}
+
+priv fn ty_def_path(s: std.meta.Schema, ty: std.meta.Ty) -> str {
+    match std.meta.ty_node(s, ty) {
+        std.meta.TyNode.Named { def, .. } => {
+            if def.id < s.defs.len() { s.defs[def.id].path.clone() } else { "" }
+        }
+        _ => ""
+    }
+}
+
+priv fn option_inner_ty(s: std.meta.Schema, ty: std.meta.Ty) -> Option<std.meta.Ty> {
+    std.meta.instance_item(s, ty, "std.Option")
+}
+
+priv fn vec_inner_ty(s: std.meta.Schema, ty: std.meta.Ty) -> Option<std.meta.Ty> {
+    std.meta.instance_item(s, ty, "std.Vec")
+}
+
+priv fn call_generic_fn(
+    mut b: std.meta.Builder,
+    callee: std.meta.Def,
+    type_args: Vec<std.meta.Ty>,
+    args: Vec<std.meta.CallArg>,
+) -> std.meta.Expr {
+    std.meta.push_expr(
+        mut b,
+        std.meta.ExprNode.Call {
+            callee,
+            type_args: type_args.clone(),
+            has_member: false,
+            member: "",
+            args: args.clone(),
+        },
+    )
+}
+
+/// A parsed chunk of a `{field}` interpolation template.
+priv enum TplPart {
+    Lit(str),
+    Field(str),
+}
+
+priv fn parse_template(tpl: str) -> Vec<TplPart> fails { std.meta.Refused } {
+    let parts = Vec.new<TplPart>()
+    let bs = std.bytes.of_str(tpl)
+    let n = bs.len()
+    let lit: str = ""
+    let i: u64 = 0u64
+    while i < n {
+        let ch = bs[i]
+        if ch == 123u8 {
+            if i + 1u64 < n && bs[i + 1u64] == 123u8 {
+                lit.push("{")
+                i += 2u64
+            } else {
+                if lit != "" {
+                    parts.push(TplPart.Lit(lit.clone()))
+                    lit = ""
+                }
+                i += 1u64
+                let start = i
+                while i < n && bs[i] != 125u8 {
+                    i += 1u64
+                }
+                if i >= n {
+                    fail refuse("", "unclosed `{` in `@biopsy.Diagnostic` template: ${tpl}")
+                }
+                let fname = tpl[start..i].clone()
+                if fname == "" {
+                    fail refuse("", "empty `{}` placeholder in `@biopsy.Diagnostic` template: ${tpl}")
+                }
+                parts.push(TplPart.Field(fname))
+                i += 1u64
+            }
+        } else if ch == 125u8 {
+            if i + 1u64 < n && bs[i + 1u64] == 125u8 {
+                lit.push("}")
+                i += 2u64
+            } else {
+                fail refuse("", "unmatched `}` in `@biopsy.Diagnostic` template: ${tpl}")
+            }
+        } else {
+            let start = i
+            i += 1u64
+            while i < n && bs[i] != 123u8 && bs[i] != 125u8 {
+                i += 1u64
+            }
+            lit.push(tpl[start..i])
+        }
+    }
+    if lit != "" {
+        parts.push(TplPart.Lit(lit))
+    }
+    parts
+}
+
+priv struct BoundField {
+    priv name: str,
+    priv ty: std.meta.Ty,
+    priv expr: std.meta.Expr,
+    priv attrs: Vec<std.meta.AttrArg>,
+}
+
+priv fn find_bound_field(fields: [BoundField], name: str) -> Option<u64> {
+    for i in 0..fields.len() {
+        if fields[i].name == name {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+/// Emit an expression evaluating a template string with optional `{field}` interpolation.
+priv fn emit_template(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    u: DiagUses,
+    tpl: str,
+    fields: [BoundField],
+    buf_name: str,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let parts = parse_template(tpl)?
+    let has_field = for p in parts {
+        if p is .Field(_) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_field {
+        let plain: str = ""
+        for p in parts {
+            match p {
+                .Lit(t) => plain.push(t)
+                .Field(_) => {}
+            }
+        }
+        return std.meta.str_lit(mut b, plain)
+    }
+
+    let str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let init = std.meta.fn_call(mut b, u.str_buf_new_fn, Vec.new<std.meta.CallArg>())
+    let steps = Vec.new<std.meta.Step>()
+    steps.push(std.meta.Step.Let { name: buf_name.clone(), ty: str_ty, value: init })
+
+    for p in parts {
+        match p {
+            .Lit(t) => {
+                let buf_loc = std.meta.local(mut b, buf_name)
+                let lit_e = std.meta.str_lit(mut b, t)
+                let call = std.meta.fn_call(
+                    mut b,
+                    u.str_buf_push_str_fn,
+                    [std.meta.inout_arg(buf_loc), std.meta.read_arg(lit_e)],
+                )
+                steps.push(std.meta.Step.Do { expr: call })
+            }
+            .Field(fname) => {
+                let Option.Some(idx) = find_bound_field(fields, fname) else {
+                    fail refuse(fname, "unknown field `{${fname}}` referenced in `@biopsy.Diagnostic` template")
+                }
+                let bf = fields[idx]
+                let buf_loc = std.meta.local(mut b, buf_name)
+                if std.meta.is_str(s, bf.ty) {
+                    let call = std.meta.fn_call(
+                        mut b,
+                        u.str_buf_push_str_fn,
+                        [std.meta.inout_arg(buf_loc), std.meta.read_arg(bf.expr)],
+                    )
+                    steps.push(std.meta.Step.Do { expr: call })
+                } else {
+                    let call = call_generic_fn(
+                        mut b,
+                        u.str_buf_push_show_fn,
+                        [bf.ty],
+                        [std.meta.inout_arg(buf_loc), std.meta.read_arg(bf.expr)],
+                    )
+                    steps.push(std.meta.Step.Do { expr: call })
+                }
+            }
+        }
+    }
+
+    let tail = std.meta.local(mut b, buf_name)
+    std.meta.seq(mut b, steps, tail)
+}
+
+priv struct ItemMeta {
+    priv message: str,
+    priv code: str,
+    priv severity: str,
+    priv help: str,
+    priv url: str,
+    priv transparent: bool,
+}
+
+priv fn read_item_meta(
+    attrs: Vec<std.meta.AttrArg>,
+    fallback_doc: str,
+    fallback_name: str,
+    parent: Option<ItemMeta>,
+) -> ItemMeta fails { std.meta.Refused } {
+    let msg = std.meta.attr_str(attrs, "message", "")?
+    if msg == "" {
+        let doc_line = first_doc_line(fallback_doc)
+        msg = if doc_line != "" { doc_line } else { fallback_name.clone() }
+    }
+    let code = std.meta.attr_str(attrs, "code", "")?
+    let help = std.meta.attr_str(attrs, "help", "")?
+    let url = std.meta.attr_str(attrs, "url", "")?
+    let sev = match std.meta.attr_variant(attrs, "severity")? {
+        .Some(v) => v
+        .None => ""
+    }
+    let transparent = std.meta.attr_bool(attrs, "transparent")?
+
+    match parent {
+        .Some(p) => {
+            if code == "" { code = p.code.clone() }
+            if help == "" { help = p.help.clone() }
+            if url == "" { url = p.url.clone() }
+            if sev == "" { sev = p.severity.clone() }
+        }
+        .None => {}
+    }
+    if sev == "" {
+        sev = "Error"
+    }
+    ItemMeta { message: msg, code, severity: sev, help, url, transparent }
+}
+
+priv fn emit_report_body(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    u: DiagUses,
+    meta: ItemMeta,
+    fields: [BoundField],
+    prefix: str,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    if meta.transparent {
+        if fields.len() != 1u64 {
+            fail refuse("", "`@biopsy.Diagnostic(transparent: true)` requires exactly one field")
+        }
+        let f0 = fields[0]
+        return call_generic_fn(
+            mut b,
+            u.to_report_transparent_fn,
+            [f0.ty],
+            [std.meta.read_arg(f0.expr)],
+        )
+    }
+
+    let rep_name = "${prefix}rep"
+    let rep_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: u.report_def, args: Vec.new<std.meta.Ty>() })
+    let sev_expr = std.meta.enum_unit(mut b, u.severity_def, meta.severity)
+    let msg_expr = emit_template(mut b, s, u, meta.message, fields, "${prefix}msg")?
+    let init_rep = std.meta.fn_call(
+        mut b,
+        u.new_report_fn,
+        [std.meta.read_arg(sev_expr), std.meta.read_arg(msg_expr)],
+    )
+
+    let steps = Vec.new<std.meta.Step>()
+    steps.push(std.meta.Step.Let { name: rep_name.clone(), ty: rep_ty, value: init_rep })
+
+    if meta.code != "" {
+        let code_expr = emit_template(mut b, s, u, meta.code, fields, "${prefix}code")?
+        let r_loc = std.meta.local(mut b, rep_name)
+        steps.push(std.meta.Step.Do {
+            expr: std.meta.fn_call(mut b, u.set_code_fn, [std.meta.inout_arg(r_loc), std.meta.read_arg(code_expr)]),
+        })
+    }
+    if meta.help != "" {
+        let help_expr = emit_template(mut b, s, u, meta.help, fields, "${prefix}help")?
+        let r_loc = std.meta.local(mut b, rep_name)
+        steps.push(std.meta.Step.Do {
+            expr: std.meta.fn_call(mut b, u.set_help_fn, [std.meta.inout_arg(r_loc), std.meta.read_arg(help_expr)]),
+        })
+    }
+    if meta.url != "" {
+        let url_expr = emit_template(mut b, s, u, meta.url, fields, "${prefix}url")?
+        let r_loc = std.meta.local(mut b, rep_name)
+        steps.push(std.meta.Step.Do {
+            expr: std.meta.fn_call(mut b, u.set_url_fn, [std.meta.inout_arg(r_loc), std.meta.read_arg(url_expr)]),
+        })
+    }
+
+    for i in 0..fields.len() {
+        let bf = fields[i]
+        let has_label_attr = std.meta.has_attr(bf.attrs, "label")?
+        let label_tpl = std.meta.attr_str(bf.attrs, "label", "")?
+        let is_primary = std.meta.attr_bool(bf.attrs, "primary")?
+        let is_labels = std.meta.attr_bool(bf.attrs, "labels")?
+        let is_source = std.meta.attr_bool(bf.attrs, "source_code")?
+        let is_cause = std.meta.attr_bool(bf.attrs, "cause")?
+        let is_related = std.meta.attr_bool(bf.attrs, "related")?
+        let is_code_field = std.meta.attr_bool(bf.attrs, "code_field")?
+        let is_help_field = std.meta.attr_bool(bf.attrs, "help_field")?
+        let is_url_field = std.meta.attr_bool(bf.attrs, "url_field")?
+        let is_severity_field = std.meta.attr_bool(bf.attrs, "severity_field")?
+
+        if is_source {
+            let r_loc = std.meta.local(mut b, rep_name)
+            let p = ty_def_path(s, bf.ty)
+            if p == "biopsy.NamedSource" {
+                steps.push(std.meta.Step.Do {
+                    expr: std.meta.fn_call(mut b, u.set_source_named_fn, [std.meta.inout_arg(r_loc), std.meta.read_arg(bf.expr)]),
+                })
+            } else if p == "biopsy.SourceMap" {
+                steps.push(std.meta.Step.Do {
+                    expr: std.meta.fn_call(mut b, u.set_source_map_fn, [std.meta.inout_arg(r_loc), std.meta.read_arg(bf.expr)]),
+                })
+            } else if std.meta.is_str(s, bf.ty) {
+                steps.push(std.meta.Step.Do {
+                    expr: std.meta.fn_call(mut b, u.set_source_str_fn, [std.meta.inout_arg(r_loc), std.meta.read_arg(bf.expr)]),
+                })
+            } else {
+                match option_inner_ty(s, bf.ty) {
+                    .Some(inner) if ty_def_path(s, inner) == "biopsy.NamedSource" => {
+                        steps.push(std.meta.Step.Do {
+                            expr: std.meta.fn_call(mut b, u.set_source_named_opt_fn, [std.meta.inout_arg(r_loc), std.meta.read_arg(bf.expr)]),
+                        })
+                    }
+                    _ => fail refuse(bf.name, "`source_code: true` requires `biopsy.NamedSource`, `Option<biopsy.NamedSource>`, `biopsy.SourceMap`, or `str`")
+                }
+            }
+        }
+
+        if has_label_attr || is_primary {
+            let lbl_expr = emit_template(mut b, s, u, label_tpl, fields, "${prefix}lbl_${std.text.show(i)}_")?
+            let prim_expr = std.meta.bool_lit(mut b, is_primary)
+            let r_loc = std.meta.local(mut b, rep_name)
+            let p = ty_def_path(s, bf.ty)
+            if p == "biopsy.SourceSpan" {
+                steps.push(std.meta.Step.Do {
+                    expr: std.meta.fn_call(
+                        mut b,
+                        u.push_span_label_fn,
+                        [std.meta.inout_arg(r_loc), std.meta.read_arg(bf.expr), std.meta.read_arg(lbl_expr), std.meta.read_arg(prim_expr)],
+                    ),
+                })
+            } else if p == "biopsy.LabeledSpan" {
+                steps.push(std.meta.Step.Do {
+                    expr: std.meta.fn_call(
+                        mut b,
+                        u.push_labeled_span_fn,
+                        [std.meta.inout_arg(r_loc), std.meta.read_arg(bf.expr), std.meta.read_arg(lbl_expr), std.meta.read_arg(prim_expr)],
+                    ),
+                })
+            } else {
+                match option_inner_ty(s, bf.ty) {
+                    .Some(inner) if ty_def_path(s, inner) == "biopsy.SourceSpan" => {
+                        steps.push(std.meta.Step.Do {
+                            expr: std.meta.fn_call(
+                                mut b,
+                                u.push_span_label_opt_fn,
+                                [std.meta.inout_arg(r_loc), std.meta.read_arg(bf.expr), std.meta.read_arg(lbl_expr), std.meta.read_arg(prim_expr)],
+                            ),
+                        })
+                    }
+                    .Some(inner) if ty_def_path(s, inner) == "biopsy.LabeledSpan" => {
+                        steps.push(std.meta.Step.Do {
+                            expr: std.meta.fn_call(
+                                mut b,
+                                u.push_labeled_span_opt_fn,
+                                [std.meta.inout_arg(r_loc), std.meta.read_arg(bf.expr), std.meta.read_arg(lbl_expr), std.meta.read_arg(prim_expr)],
+                            ),
+                        })
+                    }
+                    _ => fail refuse(bf.name, "`label` / `primary` requires `biopsy.SourceSpan`, `Option<biopsy.SourceSpan>`, `biopsy.LabeledSpan`, or `Option<biopsy.LabeledSpan>`")
+                }
+            }
+        }
+
+        if is_labels {
+            let r_loc = std.meta.local(mut b, rep_name)
+            match vec_inner_ty(s, bf.ty) {
+                .Some(inner) if ty_def_path(s, inner) == "biopsy.LabeledSpan" => {
+                    steps.push(std.meta.Step.Do {
+                        expr: std.meta.fn_call(mut b, u.push_labeled_spans_fn, [std.meta.inout_arg(r_loc), std.meta.read_arg(bf.expr)]),
+                    })
+                }
+                _ => fail refuse(bf.name, "`labels: true` requires `Vec<biopsy.LabeledSpan>`")
+            }
+        }
+
+        if is_cause {
+            let r_loc = std.meta.local(mut b, rep_name)
+            match option_inner_ty(s, bf.ty) {
+                .Some(inner) => {
+                    steps.push(std.meta.Step.Do {
+                        expr: call_generic_fn(
+                            mut b,
+                            u.push_cause_diag_opt_fn,
+                            [inner],
+                            [std.meta.inout_arg(r_loc), std.meta.read_arg(bf.expr)],
+                        ),
+                    })
+                }
+                .None => {
+                    steps.push(std.meta.Step.Do {
+                        expr: call_generic_fn(
+                            mut b,
+                            u.push_cause_diag_fn,
+                            [bf.ty],
+                            [std.meta.inout_arg(r_loc), std.meta.read_arg(bf.expr)],
+                        ),
+                    })
+                }
+            }
+        }
+
+        if is_related {
+            let r_loc = std.meta.local(mut b, rep_name)
+            match vec_inner_ty(s, bf.ty) {
+                .Some(inner) => {
+                    steps.push(std.meta.Step.Do {
+                        expr: call_generic_fn(
+                            mut b,
+                            u.push_related_diag_fn,
+                            [inner],
+                            [std.meta.inout_arg(r_loc), std.meta.read_arg(bf.expr)],
+                        ),
+                    })
+                }
+                .None => fail refuse(bf.name, "`related: true` requires `Vec<T>` where `T: biopsy.Diagnostic`")
+            }
+        }
+
+        if is_code_field {
+            let r_loc = std.meta.local(mut b, rep_name)
+            if std.meta.is_str(s, bf.ty) {
+                steps.push(std.meta.Step.Do {
+                    expr: std.meta.fn_call(mut b, u.set_code_fn, [std.meta.inout_arg(r_loc), std.meta.read_arg(bf.expr)]),
+                })
+            } else {
+                match option_inner_ty(s, bf.ty) {
+                    .Some(inner) if std.meta.is_str(s, inner) => {
+                        steps.push(std.meta.Step.Do {
+                            expr: std.meta.fn_call(mut b, u.set_code_opt_fn, [std.meta.inout_arg(r_loc), std.meta.read_arg(bf.expr)]),
+                        })
+                    }
+                    _ => fail refuse(bf.name, "`code_field: true` requires `str` or `Option<str>`")
+                }
+            }
+        }
+
+        if is_help_field {
+            let r_loc = std.meta.local(mut b, rep_name)
+            if std.meta.is_str(s, bf.ty) {
+                steps.push(std.meta.Step.Do {
+                    expr: std.meta.fn_call(mut b, u.set_help_fn, [std.meta.inout_arg(r_loc), std.meta.read_arg(bf.expr)]),
+                })
+            } else {
+                match option_inner_ty(s, bf.ty) {
+                    .Some(inner) if std.meta.is_str(s, inner) => {
+                        steps.push(std.meta.Step.Do {
+                            expr: std.meta.fn_call(mut b, u.set_help_opt_fn, [std.meta.inout_arg(r_loc), std.meta.read_arg(bf.expr)]),
+                        })
+                    }
+                    _ => fail refuse(bf.name, "`help_field: true` requires `str` or `Option<str>`")
+                }
+            }
+        }
+
+        if is_url_field {
+            let r_loc = std.meta.local(mut b, rep_name)
+            if std.meta.is_str(s, bf.ty) {
+                steps.push(std.meta.Step.Do {
+                    expr: std.meta.fn_call(mut b, u.set_url_fn, [std.meta.inout_arg(r_loc), std.meta.read_arg(bf.expr)]),
+                })
+            } else {
+                match option_inner_ty(s, bf.ty) {
+                    .Some(inner) if std.meta.is_str(s, inner) => {
+                        steps.push(std.meta.Step.Do {
+                            expr: std.meta.fn_call(mut b, u.set_url_opt_fn, [std.meta.inout_arg(r_loc), std.meta.read_arg(bf.expr)]),
+                        })
+                    }
+                    _ => fail refuse(bf.name, "`url_field: true` requires `str` or `Option<str>`")
+                }
+            }
+        }
+
+        if is_severity_field {
+            let r_loc = std.meta.local(mut b, rep_name)
+            if ty_def_path(s, bf.ty) == "biopsy.Severity" {
+                steps.push(std.meta.Step.Do {
+                    expr: std.meta.fn_call(mut b, u.set_severity_fn, [std.meta.inout_arg(r_loc), std.meta.read_arg(bf.expr)]),
+                })
+            } else {
+                fail refuse(bf.name, "`severity_field: true` requires `biopsy.Severity`")
+            }
+        }
+    }
+
+    let tail = std.meta.local(mut b, rep_name)
+    std.meta.seq(mut b, steps, tail)
+}
+
+priv fn build_diagnostic_impl(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    std.meta.check_target_non_linear(s)?
+    let u = load_uses(s)?
+    let b = std.meta.builder(s)
+    let def_info = std.meta.def_info(s, s.target)
+    let type_attrs = std.meta.def_attrs(s, s.target)
+    let self_param = std.meta.param(mut b, 0u32)
+
+    let body = match def_info.shape {
+        std.meta.DefShape.Struct { fields, .. } => {
+            let meta = read_item_meta(type_attrs, def_info.doc, def_info.name, Option.None)?
+            let bound = Vec.with_capacity<BoundField>(fields.len())
+            for i in 0..fields.len() {
+                let f = fields[i]
+                let fe = std.meta.field_expr(mut b, self_param, f.name)
+                bound.push(BoundField {
+                    name: f.name.clone(),
+                    ty: f.ty,
+                    expr: fe,
+                    attrs: f.attrs.clone(),
+                })
+            }
+            emit_report_body(mut b, s, u, meta, bound, "__bio_s_")?
+        }
+        std.meta.DefShape.Enum { variants, .. } => {
+            if variants.is_empty() {
+                fail refuse("", "`@derive(biopsy.Diagnostic)` cannot be derived for an empty enum")
+            }
+            let type_meta = read_item_meta(type_attrs, def_info.doc, def_info.name, Option.None)?
+            let arms = Vec.with_capacity<std.meta.MatchArm>(variants.len())
+            for vi in 0..variants.len() {
+                let v = variants[vi]
+                let vmeta = read_item_meta(v.attrs, v.doc, v.name, Option.Some(type_meta.clone()))?
+                let pat_fields = Vec.with_capacity<std.meta.PatField>(v.fields.len())
+                let bound = Vec.with_capacity<BoundField>(v.fields.len())
+                for fi in 0..v.fields.len() {
+                    let f = v.fields[fi]
+                    let local_name = "__bio_v${std.text.show(vi)}_f${std.text.show(fi)}"
+                    let pat = std.meta.bind_pat(mut b, local_name)
+                    pat_fields.push(std.meta.PatField { name: f.name.clone(), pat })
+                    let loc = std.meta.local(mut b, local_name)
+                    bound.push(BoundField {
+                        name: f.name.clone(),
+                        ty: f.ty,
+                        expr: loc,
+                        attrs: f.attrs.clone(),
+                    })
+                }
+                let vpat = std.meta.push_pat(
+                    mut b,
+                    std.meta.PatNode.Variant {
+                        ty: s.target,
+                        variant: v.name.clone(),
+                        fields: pat_fields,
+                    },
+                )
+                let arm_body = emit_report_body(
+                    mut b,
+                    s,
+                    u,
+                    vmeta,
+                    bound,
+                    "__bio_v${std.text.show(vi)}_",
+                )?
+                arms.push(std.meta.arm(mut b, vpat, arm_body))
+            }
+            std.meta.match_expr(mut b, self_param, arms)
+        }
+        _ => fail refuse("", "`@derive(biopsy.Diagnostic)` only supports structs and enums")
+    }
+
+    std.meta.emit(
+        b,
+        [std.meta.ImplFn { name: "diagnostic", overflow: std.meta.OverflowMode.Default, body }],
+    )
+}
+
+/// Compile-time deriver entry point referenced by `@deriver(biopsy.internal.derive_diagnostic, ...)`.
+@budget(max_steps: 4000000)
+pub fn derive_diagnostic(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        build_diagnostic_impl(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason }
+    }
+}

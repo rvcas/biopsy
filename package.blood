@@ -1,0 +1,7 @@
+/// Biopsy: miette-inspired pretty diagnostic reporting for Blood with `@derive(biopsy.Diagnostic)`.
+Package {
+    name: "biopsy"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+}

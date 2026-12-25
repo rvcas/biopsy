@@ -1,0 +1,443 @@
+namespace biopsy
+
+// ---------------------------------------------------------------------------
+// NarratableHandler (screen-reader & plain-text accessible format)
+// ---------------------------------------------------------------------------
+
+/// Screen-reader and plain-text friendly report handler (inspired by miette's `NarratableReportHandler`).
+@derive(Copy, Eq, Show)
+pub struct NarratableHandler {
+    pub context_lines: u64 = 1u64,
+    pub tab_width: u64 = 4u64,
+    pub cause_chain: bool = true,
+}
+
+/// Create a default `NarratableHandler`.
+pub fn NarratableHandler.new() -> NarratableHandler {
+    NarratableHandler {}
+}
+
+/// Set the number of surrounding context lines included in snippets.
+pub fn NarratableHandler.set_context_lines(move h: NarratableHandler, lines: u64) -> NarratableHandler {
+    h.context_lines = lines
+    h
+}
+
+priv fn severity_title(sev: Severity) -> str {
+    match sev {
+        .Error => "Error"
+        .Warning => "Warning"
+        .Advice => "Advice"
+    }
+}
+
+priv fn render_narratable_inner(h: NarratableHandler, r: Report, mut out: str) {
+    out.push(severity_title(r.severity))
+    out.push(": ")
+    out.push(r.message)
+    match r.code {
+        .Some(c) if c != "" => {
+            out.push(" (code: ")
+            out.push(c)
+            out.push(")")
+        }
+        _ => {}
+    }
+    out.push("\n")
+    out.push("    Diagnostic severity: ")
+    out.push(r.severity.name())
+    out.push("\n")
+
+    match r.url {
+        .Some(u) if u != "" => {
+            out.push("    Diagnostic url: ")
+            out.push(u)
+            out.push("\n")
+        }
+        _ => {}
+    }
+
+    if h.cause_chain && !r.causes.is_empty() {
+        let causes = Vec.new<str>()
+        collect_causes(r, mut causes)
+        for i in 0..causes.len() {
+            out.push("    Caused by: ")
+            out.push(causes[i])
+            out.push("\n")
+        }
+    }
+
+    let order = collect_source_order(r)
+    for oi in 0..order.len() {
+        let sid = order[oi]
+        let Option.Some(src) = r.sources.get(sid) else { continue }
+        let resolved = resolve_labels_for_source(r, src, sid, h.tab_width)
+        if resolved.is_empty() {
+            continue
+        }
+        let hdr_line = resolved[0].start_line + 1u64
+        let hdr_col = resolved[0].start_col + 1u64
+        for i in 0..resolved.len() {
+            if resolved[i].primary {
+                hdr_line = resolved[i].start_line + 1u64
+                hdr_col = resolved[i].start_col + 1u64
+                break
+            }
+        }
+        out.push("    Begin snippet for ")
+        out.push(src.name)
+        out.push(" starting at line ")
+        out.push(std.text.show(hdr_line))
+        out.push(", column ")
+        out.push(std.text.show(hdr_col))
+        out.push("\n\n")
+
+        let visible = compute_visible_lines(resolved, src.line_count(), h.context_lines)
+        for vi in 0..visible.len() {
+            let line_idx = visible[vi]
+            out.push("snippet line ")
+            out.push(std.text.show(line_idx + 1u64))
+            out.push(": ")
+            out.push(expand_tabs(src.line_text(line_idx), h.tab_width))
+            out.push("\n")
+
+            for li in 0..resolved.len() {
+                let rl = resolved[li]
+                if rl.start_line == line_idx {
+                    out.push("    ")
+                    if rl.primary {
+                        out.push("primary label")
+                    } else {
+                        out.push("label")
+                    }
+                    if rl.is_multiline {
+                        out.push(" from line ")
+                        out.push(std.text.show(rl.start_line + 1u64))
+                        out.push(", column ")
+                        out.push(std.text.show(rl.start_col + 1u64))
+                        out.push(" to line ")
+                        out.push(std.text.show(rl.end_line + 1u64))
+                        out.push(", column ")
+                        out.push(std.text.show(rl.end_col + 1u64))
+                    } else {
+                        out.push(" at line ")
+                        out.push(std.text.show(rl.start_line + 1u64))
+                        out.push(", columns ")
+                        out.push(std.text.show(rl.start_col + 1u64))
+                        out.push(" to ")
+                        out.push(std.text.show(rl.end_col))
+                    }
+                    match rl.label {
+                        .Some(txt) if txt != "" => {
+                            out.push(": ")
+                            out.push(txt)
+                        }
+                        _ => {}
+                    }
+                    out.push("\n")
+                }
+            }
+        }
+    }
+
+    match r.help {
+        .Some(help) if help != "" => {
+            out.push("    diagnostic help: ")
+            out.push(help)
+            out.push("\n")
+        }
+        _ => {}
+    }
+
+    for i in 0..r.related.len() {
+        out.push("\n")
+        render_narratable_inner(h, r.related[i], mut out)
+    }
+}
+
+/// Render any `Diagnostic` in accessible plain-text narrative form.
+pub fn NarratableHandler.render<D: Diagnostic>(h: NarratableHandler, diag: D) -> str {
+    let report = D.diagnostic(diag)
+    let out: str = ""
+    render_narratable_inner(h, report, mut out)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// JsonHandler (structured JSON for editors, LSPs, and CI tooling)
+// ---------------------------------------------------------------------------
+
+/// Structured JSON report handler (inspired by miette's `JSONReportHandler`).
+@derive(Copy, Eq, Show)
+pub struct JsonHandler {}
+
+/// Create a `JsonHandler`.
+pub fn JsonHandler.new() -> JsonHandler {
+    JsonHandler {}
+}
+
+priv fn hex_digit(n: u8) -> str {
+    match n {
+        0u8 => "0"
+        1u8 => "1"
+        2u8 => "2"
+        3u8 => "3"
+        4u8 => "4"
+        5u8 => "5"
+        6u8 => "6"
+        7u8 => "7"
+        8u8 => "8"
+        9u8 => "9"
+        10u8 => "a"
+        11u8 => "b"
+        12u8 => "c"
+        13u8 => "d"
+        14u8 => "e"
+        _ => "f"
+    }
+}
+
+priv fn push_json_str(mut out: str, s: str) {
+    out.push("\"")
+    let bs = std.bytes.of_str(s)
+    let n = bs.len()
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = bs[i]
+        let esc = if b == 34u8 {
+            "\\\""
+        } else if b == 92u8 {
+            "\\\\"
+        } else if b == 8u8 {
+            "\\b"
+        } else if b == 12u8 {
+            "\\f"
+        } else if b == 10u8 {
+            "\\n"
+        } else if b == 13u8 {
+            "\\r"
+        } else if b == 9u8 {
+            "\\t"
+        } else if b < 32u8 {
+            let hi = hex_digit((b >> 4u8) & 15u8)
+            let lo = hex_digit(b & 15u8)
+            "\\u00${hi}${lo}"
+        } else {
+            ""
+        }
+        if esc != "" {
+            if i > seg_start {
+                out.push(s[seg_start..i])
+            }
+            out.push(esc)
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if seg_start < n {
+        out.push(s[seg_start..n])
+    }
+    out.push("\"")
+}
+
+priv fn push_json_opt_str(mut out: str, opt: Option<str>) {
+    match opt {
+        .Some(s) => push_json_str(mut out, s)
+        .None => out.push("null")
+    }
+}
+
+priv fn render_json_inner(r: Report, mut out: str) {
+    out.push("{")
+    out.push("\"message\":")
+    push_json_str(mut out, r.message)
+    out.push(",\"code\":")
+    push_json_opt_str(mut out, r.code)
+    out.push(",\"severity\":")
+    push_json_str(mut out, r.severity.name())
+
+    out.push(",\"causes\":[")
+    let causes = Vec.new<str>()
+    collect_causes(r, mut causes)
+    for i in 0..causes.len() {
+        if i > 0u64 { out.push(",") }
+        push_json_str(mut out, causes[i])
+    }
+    out.push("]")
+
+    out.push(",\"url\":")
+    push_json_opt_str(mut out, r.url)
+    out.push(",\"help\":")
+    push_json_opt_str(mut out, r.help)
+
+    // Primary filename if available
+    let primary_file: Option<str> = Option.None
+    if !r.labels.is_empty() {
+        let sid = r.labels[0].source_id
+        for i in 0..r.labels.len() {
+            if r.labels[i].primary {
+                sid = r.labels[i].source_id
+                break
+            }
+        }
+        match r.sources.get(sid) {
+            .Some(src) => { primary_file = Option.Some(src.name) }
+            .None => {}
+        }
+    } else if !r.sources.is_empty() {
+        primary_file = Option.Some(r.sources.sources[0].name.clone())
+    }
+    out.push(",\"filename\":")
+    push_json_opt_str(mut out, primary_file)
+
+    out.push(",\"labels\":[")
+    for i in 0..r.labels.len() {
+        if i > 0u64 { out.push(",") }
+        let l = r.labels[i]
+        out.push("{\"label\":")
+        push_json_opt_str(mut out, l.label)
+        out.push(",\"primary\":")
+        out.push(if l.primary { "true" } else { "false" })
+        out.push(",\"source_id\":")
+        out.push(std.text.show(l.source_id))
+        match r.sources.get(l.source_id) {
+            .Some(src) => {
+                let lc = src.line_col(l.span.offset)
+                out.push(",\"filename\":")
+                push_json_str(mut out, src.name)
+                out.push(",\"span\":{\"offset\":")
+                out.push(std.text.show(l.span.offset))
+                out.push(",\"length\":")
+                out.push(std.text.show(l.span.len))
+                out.push(",\"line\":")
+                out.push(std.text.show(lc.line))
+                out.push(",\"column\":")
+                out.push(std.text.show(lc.col))
+                out.push("}")
+            }
+            .None => {
+                out.push(",\"filename\":null,\"span\":{\"offset\":")
+                out.push(std.text.show(l.span.offset))
+                out.push(",\"length\":")
+                out.push(std.text.show(l.span.len))
+                out.push("}")
+            }
+        }
+        out.push("}")
+    }
+    out.push("]")
+
+    out.push(",\"related\":[")
+    for i in 0..r.related.len() {
+        if i > 0u64 { out.push(",") }
+        render_json_inner(r.related[i], mut out)
+    }
+    out.push("]")
+    out.push("}")
+}
+
+/// Render any `Diagnostic` as a single compact RFC 8259 JSON object.
+pub fn JsonHandler.render<D: Diagnostic>(h: JsonHandler, diag: D) -> str {
+    let _ = h
+    let report = D.diagnostic(diag)
+    let out: str = ""
+    render_json_inner(report, mut out)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// CompactHandler (single-line editor/quickfix format)
+// ---------------------------------------------------------------------------
+
+/// Compact single-line report handler (`file:line:col: severity[code]: message`).
+@derive(Copy, Eq, Show)
+pub struct CompactHandler {}
+
+/// Create a `CompactHandler`.
+pub fn CompactHandler.new() -> CompactHandler {
+    CompactHandler {}
+}
+
+priv fn render_compact_inner(r: Report, mut out: str) {
+    // Locate primary (or first) label for file:line:col prefix
+    if !r.labels.is_empty() {
+        let best = r.labels[0]
+        for i in 0..r.labels.len() {
+            if r.labels[i].primary {
+                best = r.labels[i]
+                break
+            }
+        }
+        match r.sources.get(best.source_id) {
+            .Some(src) => {
+                let lc = src.line_col(best.span.offset)
+                out.push(src.name)
+                out.push(":")
+                out.push(std.text.show(lc.line))
+                out.push(":")
+                out.push(std.text.show(lc.col))
+                out.push(": ")
+            }
+            .None => {}
+        }
+    }
+    out.push(r.severity.name())
+    match r.code {
+        .Some(c) if c != "" => {
+            out.push("[")
+            out.push(c)
+            out.push("]")
+        }
+        _ => {}
+    }
+    out.push(": ")
+    out.push(r.message)
+    out.push("\n")
+    for i in 0..r.related.len() {
+        render_compact_inner(r.related[i], mut out)
+    }
+}
+
+/// Render any `Diagnostic` in compact single-line format.
+pub fn CompactHandler.render<D: Diagnostic>(h: CompactHandler, diag: D) -> str {
+    let _ = h
+    let report = D.diagnostic(diag)
+    let out: str = ""
+    render_compact_inner(report, mut out)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Top-level convenience entry points
+// ---------------------------------------------------------------------------
+
+/// Render a `Diagnostic` with the default Unicode + ANSI color graphical theme.
+pub fn render<D: Diagnostic>(diag: D) -> str {
+    GraphicalHandler.new().render<D>(diag)
+}
+
+/// Render a `Diagnostic` with rounded Unicode box-drawing and no ANSI color escapes.
+pub fn render_plain<D: Diagnostic>(diag: D) -> str {
+    GraphicalHandler.unicode_nocolor().render<D>(diag)
+}
+
+/// Render a `Diagnostic` with ASCII box-drawing and no ANSI color escapes.
+pub fn render_ascii<D: Diagnostic>(diag: D) -> str {
+    GraphicalHandler.ascii_nocolor().render<D>(diag)
+}
+
+/// Render a `Diagnostic` in accessible plain-text narrative form.
+pub fn render_narratable<D: Diagnostic>(diag: D) -> str {
+    NarratableHandler.new().render<D>(diag)
+}
+
+/// Render a `Diagnostic` as structured JSON.
+pub fn render_json<D: Diagnostic>(diag: D) -> str {
+    JsonHandler.new().render<D>(diag)
+}
+
+/// Render a `Diagnostic` as compact `file:line:col: severity[code]: message` lines.
+pub fn render_compact<D: Diagnostic>(diag: D) -> str {
+    CompactHandler.new().render<D>(diag)
+}

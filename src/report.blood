@@ -1,0 +1,311 @@
+namespace biopsy
+
+/// Severity level of a diagnostic report.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Severity {
+    Error,
+    Warning,
+    Advice,
+}
+
+/// Lowercase display name of a severity (`"error"`, `"warning"`, `"advice"`).
+pub fn Severity.name(s: Severity) -> str {
+    match s {
+        .Error => "error"
+        .Warning => "warning"
+        .Advice => "advice"
+    }
+}
+
+/// A highlighted source span with an optional message, primary flag, and source ID.
+@derive(Eq, Show)
+pub struct LabeledSpan {
+    pub span: SourceSpan,
+    pub label: Option<str> = .None,
+    pub primary: bool = false,
+    pub source_id: u32 = 0u32,
+}
+
+/// Construct a `LabeledSpan` with full control over span, label, and primary flag.
+pub fn LabeledSpan.new(span: SourceSpan, label: Option<str>, primary: bool) -> LabeledSpan {
+    LabeledSpan {
+        span,
+        label: label.clone(),
+        primary,
+        source_id: 0u32,
+    }
+}
+
+/// Construct a secondary labeled span with message `label`.
+pub fn LabeledSpan.at(span: SourceSpan, label: str) -> LabeledSpan {
+    LabeledSpan {
+        span,
+        label: Option.Some(label.clone()),
+        primary: false,
+        source_id: 0u32,
+    }
+}
+
+/// Construct a primary labeled span with message `label`.
+pub fn LabeledSpan.primary(span: SourceSpan, label: str) -> LabeledSpan {
+    LabeledSpan {
+        span,
+        label: Option.Some(label.clone()),
+        primary: true,
+        source_id: 0u32,
+    }
+}
+
+/// Construct an unlabeled secondary underline span.
+pub fn LabeledSpan.underline(span: SourceSpan) -> LabeledSpan {
+    LabeledSpan {
+        span,
+        label: Option.None,
+        primary: false,
+        source_id: 0u32,
+    }
+}
+
+/// Construct an unlabeled primary underline span.
+pub fn LabeledSpan.primary_underline(span: SourceSpan) -> LabeledSpan {
+    LabeledSpan {
+        span,
+        label: Option.None,
+        primary: true,
+        source_id: 0u32,
+    }
+}
+
+/// Attach a `SourceMap` source ID to this label (for multi-file diagnostics).
+pub fn LabeledSpan.in_source(move l: LabeledSpan, source_id: u32) -> LabeledSpan {
+    l.source_id = source_id
+    l
+}
+
+/// A styled byte range within a single source line, produced by a `Highlighter`.
+@derive(Copy, Eq, Show)
+pub struct HighlightSpan {
+    pub start: u64,
+    pub end: u64,
+    pub style: Style,
+}
+
+/// Pluggable line-oriented syntax highlighter for source snippets.
+pub trait Highlighter {
+    fn highlight_line(h: Self, language: str, line: str) -> Vec<HighlightSpan>;
+}
+
+/// Default no-op syntax highlighter (no extra source coloring).
+@derive(Copy, Eq, Show)
+pub struct NoHighlight {}
+
+impl Highlighter for NoHighlight {
+    fn highlight_line(h: NoHighlight, language: str, line: str) -> Vec<HighlightSpan> {
+        let _ = h
+        let _ = language
+        let _ = line
+        Vec.new<HighlightSpan>()
+    }
+}
+
+/// Rich diagnostic report holding message, metadata, sources, labeled spans, causes, and related reports.
+@derive(Eq, Show)
+pub struct Report {
+    pub message: str,
+    pub code: Option<str> = .None,
+    pub severity: Severity = .Error,
+    pub help: Option<str> = .None,
+    pub url: Option<str> = .None,
+    pub sources: SourceMap = SourceMap.new(),
+    pub labels: Vec<LabeledSpan> = [],
+    pub causes: Vec<Report> = [],
+    pub related: Vec<Report> = [],
+}
+
+/// Create a report with explicit `severity` and headline `message`.
+pub fn Report.new(severity: Severity, message: str) -> Report {
+    Report {
+        message: message.clone(),
+        severity,
+    }
+}
+
+/// Create an error report with headline `message`.
+pub fn Report.error(message: str) -> Report {
+    Report.new(.Error, message)
+}
+
+/// Create a warning report with headline `message`.
+pub fn Report.warning(message: str) -> Report {
+    Report.new(.Warning, message)
+}
+
+/// Create an advice/info report with headline `message`.
+pub fn Report.advice(message: str) -> Report {
+    Report.new(.Advice, message)
+}
+
+/// Set the diagnostic code (e.g. `"nash::type::mismatch"`).
+pub fn Report.with_code(move r: Report, code: str) -> Report {
+    r.code = Option.Some(code.clone())
+    r
+}
+
+/// Override the diagnostic severity.
+pub fn Report.with_severity(move r: Report, severity: Severity) -> Report {
+    r.severity = severity
+    r
+}
+
+/// Set the actionable help message displayed below the snippet.
+pub fn Report.with_help(move r: Report, help: str) -> Report {
+    r.help = Option.Some(help.clone())
+    r
+}
+
+/// Set the documentation URL (rendered as an OSC-8 hyperlink when enabled by the theme).
+pub fn Report.with_url(move r: Report, url: str) -> Report {
+    r.url = Option.Some(url.clone())
+    r
+}
+
+/// Attach a single `NamedSource` as the report's source code.
+pub fn Report.with_source(move r: Report, src: NamedSource) -> Report {
+    r.sources = SourceMap.from_single(src)
+    r
+}
+
+/// Convenience helper attaching `(name, text)` as the report's single source file.
+pub fn Report.with_source_code(move r: Report, name: str, text: str) -> Report {
+    r.sources = SourceMap.from_single(NamedSource.new(name, text))
+    r
+}
+
+/// Attach a multi-file `SourceMap` to the report.
+pub fn Report.with_source_map(move r: Report, sources: SourceMap) -> Report {
+    r.sources = sources.clone()
+    r
+}
+
+/// Append a `LabeledSpan` to the report.
+pub fn Report.with_label(move r: Report, label: LabeledSpan) -> Report {
+    r.labels.push(label.clone())
+    r
+}
+
+/// Append multiple `LabeledSpan`s to the report.
+pub fn Report.with_labels(move r: Report, labels: [LabeledSpan]) -> Report {
+    for i in 0..labels.len() {
+        r.labels.push(labels[i].clone())
+    }
+    r
+}
+
+/// Append a primary labeled span on source `0`.
+pub fn Report.with_primary_label(move r: Report, span: SourceSpan, label: str) -> Report {
+    r.labels.push(LabeledSpan.primary(span, label))
+    r
+}
+
+/// Append a secondary labeled span on source `0`.
+pub fn Report.with_secondary_label(move r: Report, span: SourceSpan, label: str) -> Report {
+    r.labels.push(LabeledSpan.at(span, label))
+    r
+}
+
+/// Append a cause report to the diagnostic's cause chain (`Caused by:`).
+pub fn Report.with_cause(move r: Report, cause: Report) -> Report {
+    r.causes.push(cause.clone())
+    r
+}
+
+/// Append a related diagnostic report rendered beneath this diagnostic.
+pub fn Report.with_related(move r: Report, rel: Report) -> Report {
+    r.related.push(rel.clone())
+    r
+}
+
+/// Imperatively append a label to `r`.
+pub fn Report.add_label(mut r: Report, label: LabeledSpan) {
+    r.labels.push(label.clone())
+}
+
+/// Imperatively add a source file to `r.sources`, returning its dense `u32` ID.
+pub fn Report.add_source(mut r: Report, src: NamedSource) -> u32 {
+    r.sources.add(src)
+}
+
+/// Imperatively append a cause report to `r`.
+pub fn Report.add_cause(mut r: Report, cause: Report) {
+    r.causes.push(cause.clone())
+}
+
+/// Imperatively append a related report to `r`.
+pub fn Report.add_related(mut r: Report, rel: Report) {
+    r.related.push(rel.clone())
+}
+
+/// Trait implemented by rich diagnostic error types (manually or via `@derive(biopsy.Diagnostic)`).
+///
+/// `@biopsy.Diagnostic(...)` attributes supported by the deriver:
+/// - Type / variant level:
+///   - `message`: headline template with optional `{field}` interpolation (defaults to first doc line or type/variant name).
+///   - `code`: diagnostic code template with optional `{field}` interpolation.
+///   - `severity`: `.Error`, `.Warning`, or `.Advice`.
+///   - `help`: help text template with optional `{field}` interpolation.
+///   - `url`: documentation URL template with optional `{field}` interpolation.
+///   - `transparent`: on a single-field struct or variant, delegate directly to that field's `Diagnostic` impl.
+/// - Field level:
+///   - `label`: span label template with optional `{field}` interpolation (supports `SourceSpan`, `Option<SourceSpan>`, `LabeledSpan`, `Option<LabeledSpan>`).
+///   - `primary`: marks the field's span as primary (works with or without `label`).
+///   - `labels`: marks a `Vec<LabeledSpan>` field whose items are all appended.
+///   - `source_code`: marks a `NamedSource`, `Option<NamedSource>`, `SourceMap`, or `str` field as source code.
+///   - `cause`: marks a `T: Diagnostic` or `Option<T>` field as an underlying cause.
+///   - `related`: marks a `Vec<T>` (`T: Diagnostic`) field as related diagnostics.
+///   - `code_field` / `help_field` / `url_field`: marks a `str` or `Option<str>` field as dynamic metadata.
+///   - `severity_field`: marks a `Severity` field as dynamic severity.
+@deriver(
+    biopsy.internal.derive_diagnostic,
+    attrs: biopsy.internal.DiagnosticAttrs,
+    uses: [
+        biopsy.Report,
+        biopsy.Severity,
+        biopsy.SourceSpan,
+        biopsy.LabeledSpan,
+        biopsy.NamedSource,
+        biopsy.SourceMap,
+        biopsy.internal.new_report,
+        biopsy.internal.set_code,
+        biopsy.internal.set_code_opt,
+        biopsy.internal.set_help,
+        biopsy.internal.set_help_opt,
+        biopsy.internal.set_url,
+        biopsy.internal.set_url_opt,
+        biopsy.internal.set_severity,
+        biopsy.internal.set_source_named,
+        biopsy.internal.set_source_named_opt,
+        biopsy.internal.set_source_map,
+        biopsy.internal.set_source_str,
+        biopsy.internal.push_span_label,
+        biopsy.internal.push_span_label_opt,
+        biopsy.internal.push_labeled_span,
+        biopsy.internal.push_labeled_span_opt,
+        biopsy.internal.push_labeled_spans,
+        biopsy.internal.push_cause_diag,
+        biopsy.internal.push_cause_diag_opt,
+        biopsy.internal.push_related_diag,
+        biopsy.internal.to_report_transparent,
+        biopsy.internal.str_buf_new,
+        biopsy.internal.str_buf_push_str,
+        biopsy.internal.str_buf_push_show,
+    ],
+)
+pub trait Diagnostic {
+    fn diagnostic(d: Self) -> biopsy.Report;
+}
+
+impl Diagnostic for Report {
+    fn diagnostic(d: Report) -> Report {
+        d.clone()
+    }
+}

@@ -1,0 +1,338 @@
+namespace biopsy
+
+/// Byte offset and length identifying a region within a source document.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SourceSpan {
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// Construct a span from a byte `offset` and byte `len`.
+pub fn SourceSpan.new(offset: u64, len: u64) -> SourceSpan {
+    SourceSpan { offset, len }
+}
+
+/// Construct a span from `[start, end)` byte offsets (clamped so `end >= start`).
+pub fn SourceSpan.range(start: u64, end: u64) -> SourceSpan {
+    let len = if end > start { end - start } else { 0u64 }
+    SourceSpan { offset: start, len }
+}
+
+/// Construct a zero-width point span at byte `offset`.
+pub fn SourceSpan.point(offset: u64) -> SourceSpan {
+    SourceSpan { offset, len: 0u64 }
+}
+
+/// Construct an empty span at byte offset 0.
+pub fn SourceSpan.empty() -> SourceSpan {
+    SourceSpan { offset: 0u64, len: 0u64 }
+}
+
+/// Exclusive end byte offset (`offset + len`).
+pub fn SourceSpan.end(s: SourceSpan) -> u64 {
+    s.offset + s.len
+}
+
+/// Whether the span has zero length.
+pub fn SourceSpan.is_empty(s: SourceSpan) -> bool {
+    s.len == 0u64
+}
+
+/// 1-based line and character column coordinates in a source document.
+@derive(Copy, Eq, Ord, Show)
+pub struct LineCol {
+    pub line: u64,
+    pub col: u64,
+}
+
+/// Snap a byte offset downward to the nearest valid UTF-8 character boundary.
+pub fn snap_utf8_down(text: str, off: u64) -> u64 {
+    let bs = std.bytes.of_str(text)
+    let n = bs.len()
+    let i = if off > n { n } else { off }
+    while i > 0u64 && i < n && (bs[i] & 0xC0u8) == 0x80u8 {
+        i -= 1u64
+    }
+    i
+}
+
+/// Snap a byte offset upward to the nearest valid UTF-8 character boundary.
+pub fn snap_utf8_up(text: str, off: u64) -> u64 {
+    let bs = std.bytes.of_str(text)
+    let n = bs.len()
+    let i = if off > n { n } else { off }
+    while i < n && (bs[i] & 0xC0u8) == 0x80u8 {
+        i += 1u64
+    }
+    i
+}
+
+/// Count UTF-8 scalar values in `text[start..end]` (byte offsets clamped to UTF-8 boundaries).
+pub fn utf8_char_count(text: str, start: u64, end: u64) -> u64 {
+    let bs = std.bytes.of_str(text)
+    let n = bs.len()
+    let lo = if start > n { n } else { start }
+    let hi = if end > n { n } else { end }
+    if hi <= lo {
+        return 0u64
+    }
+    let count: u64 = 0u64
+    let i = lo
+    while i < hi {
+        if (bs[i] & 0xC0u8) != 0x80u8 {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Compute the 0-based visual column of byte offset `target_byte` within `line_text`,
+/// expanding `\t` to multiples of `tab_width` (minimum 1).
+pub fn visual_col_in_line(line_text: str, target_byte: u64, tab_width: u64) -> u64 {
+    let tw = if tab_width == 0u64 { 1u64 } else { tab_width }
+    let bs = std.bytes.of_str(line_text)
+    let n = bs.len()
+    let limit = if target_byte > n { n } else { target_byte }
+    let col: u64 = 0u64
+    let i: u64 = 0u64
+    while i < limit {
+        let b = bs[i]
+        if b == 9u8 {
+            let rem = col % tw
+            col += tw - rem
+        } else if (b & 0xC0u8) != 0x80u8 {
+            col += 1u64
+        }
+        i += 1u64
+    }
+    col
+}
+
+/// Expand tabs in a single line into spaces using `tab_width` (minimum 1).
+pub fn expand_tabs(line_text: str, tab_width: u64) -> str {
+    let tw = if tab_width == 0u64 { 1u64 } else { tab_width }
+    let bs = std.bytes.of_str(line_text)
+    let n = bs.len()
+    let has_tab = for i in 0..n {
+        if bs[i] == 9u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_tab {
+        return line_text.clone()
+    }
+    let out: str = ""
+    let col: u64 = 0u64
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = bs[i]
+        if b == 9u8 {
+            if i > seg_start {
+                out.push(line_text[seg_start..i])
+            }
+            let spaces = tw - (col % tw)
+            for _ in 0..spaces {
+                out.push(" ")
+            }
+            col += spaces
+            seg_start = i + 1u64
+        } else if (b & 0xC0u8) != 0x80u8 {
+            col += 1u64
+        }
+        i += 1u64
+    }
+    if seg_start < n {
+        out.push(line_text[seg_start..n])
+    }
+    out
+}
+
+/// A named source file with a precomputed line-start byte index for `O(log n)` lookups.
+@derive(Eq, Show)
+pub struct NamedSource {
+    pub name: str,
+    pub text: str,
+    pub language: str = "",
+    priv line_starts: Vec<u64>,
+}
+
+priv fn compute_line_starts(text: str) -> Vec<u64> {
+    let bs = std.bytes.of_str(text)
+    let n = bs.len()
+    let starts = Vec.with_capacity<u64>(16u64)
+    starts.push(0u64)
+    for i in 0..n {
+        if bs[i] == 10u8 {
+            starts.push(i + 1u64)
+        }
+    }
+    starts
+}
+
+/// Create a named source document from a display name (e.g. file path) and UTF-8 text.
+pub fn NamedSource.new(name: str, text: str) -> NamedSource {
+    let line_starts = compute_line_starts(text)
+    NamedSource {
+        name: name.clone(),
+        text: text.clone(),
+        language: "",
+        line_starts,
+    }
+}
+
+/// Attach a language tag (e.g. `"nash"`, `"blood"`, `"rust"`) for syntax highlighters.
+pub fn NamedSource.with_language(move s: NamedSource, language: str) -> NamedSource {
+    s.language = language.clone()
+    s
+}
+
+/// Total number of lines in the source document (at least 1).
+pub fn NamedSource.line_count(s: NamedSource) -> u64 {
+    if s.line_starts.is_empty() { 1u64 } else { s.line_starts.len() }
+}
+
+/// Byte length of the underlying source text.
+pub fn NamedSource.byte_len(s: NamedSource) -> u64 {
+    std.bytes.of_str(s.text).len()
+}
+
+/// 0-based line index containing byte `offset`.
+pub fn NamedSource.line_index_at(s: NamedSource, offset: u64) -> u64 {
+    let count = s.line_starts.len()
+    if count <= 1u64 {
+        return 0u64
+    }
+    let text_len = std.bytes.of_str(s.text).len()
+    let clamped = if offset > text_len { text_len } else { offset }
+    let lo: u64 = 0u64
+    let hi: u64 = count
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if s.line_starts[mid] <= clamped {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Byte bounds `(start, end)` of 0-based `line_idx`, excluding trailing `\n` or `\r\n`.
+pub fn NamedSource.line_byte_bounds(s: NamedSource, line_idx: u64) -> (u64, u64) {
+    let count = s.line_starts.len()
+    let bs = std.bytes.of_str(s.text)
+    let text_len = bs.len()
+    if count == 0u64 || line_idx >= count {
+        return (text_len, text_len)
+    }
+    let start = s.line_starts[line_idx]
+    let end = if line_idx + 1u64 < count {
+        s.line_starts[line_idx + 1u64]
+    } else {
+        text_len
+    }
+    if end > start && bs[end - 1u64] == 10u8 {
+        end -= 1u64
+    }
+    if end > start && bs[end - 1u64] == 13u8 {
+        end -= 1u64
+    }
+    (start, end)
+}
+
+/// Text slice for 0-based `line_idx`, without trailing line endings.
+pub fn NamedSource.line_text(s: NamedSource, line_idx: u64) -> str {
+    let (start, end) = s.line_byte_bounds(line_idx)
+    if end <= start {
+        return ""
+    }
+    s.text[start..end].clone()
+}
+
+/// 1-based `(line, col)` coordinates for byte `offset`.
+pub fn NamedSource.line_col(s: NamedSource, offset: u64) -> LineCol {
+    let line_idx = s.line_index_at(offset)
+    let (start, _) = s.line_byte_bounds(line_idx)
+    let text_len = std.bytes.of_str(s.text).len()
+    let clamped = if offset > text_len { text_len } else { offset }
+    let col_chars = if clamped > start { utf8_char_count(s.text, start, clamped) } else { 0u64 }
+    LineCol { line: line_idx + 1u64, col: col_chars + 1u64 }
+}
+
+/// Convert 1-based `(line, col)` character coordinates into a byte offset.
+pub fn NamedSource.offset_of_line_col(s: NamedSource, line: u64, col: u64) -> u64 {
+    let line_idx = if line > 0u64 { line - 1u64 } else { 0u64 }
+    let (start, end) = s.line_byte_bounds(line_idx)
+    let target_chars = if col > 0u64 { col - 1u64 } else { 0u64 }
+    let bs = std.bytes.of_str(s.text)
+    let seen: u64 = 0u64
+    let i = start
+    while i < end && seen < target_chars {
+        i += 1u64
+        while i < end && (bs[i] & 0xC0u8) == 0x80u8 {
+            i += 1u64
+        }
+        seen += 1u64
+    }
+    i
+}
+
+/// Build a `SourceSpan` from 1-based `(line, col)` and a byte length.
+pub fn NamedSource.span_from_line_col(s: NamedSource, line: u64, col: u64, len: u64) -> SourceSpan {
+    let off = s.offset_of_line_col(line, col)
+    SourceSpan { offset: off, len }
+}
+
+/// Multi-file source registry addressed by dense `u32` source IDs.
+@derive(Eq, Show)
+pub struct SourceMap {
+    pub sources: Vec<NamedSource>,
+}
+
+/// Create an empty `SourceMap`.
+pub fn SourceMap.new() -> SourceMap {
+    SourceMap { sources: Vec.new<NamedSource>() }
+}
+
+/// Create a `SourceMap` seeded with a single `NamedSource` (assigned ID `0`).
+pub fn SourceMap.from_single(src: NamedSource) -> SourceMap {
+    let sources = Vec.with_capacity<NamedSource>(1u64)
+    sources.push(src.clone())
+    SourceMap { sources }
+}
+
+/// Add a `NamedSource` to the registry and return its dense `u32` ID.
+pub fn SourceMap.add(mut m: SourceMap, src: NamedSource) -> u32 {
+    let id = m.sources.len().to_u32()
+    m.sources.push(src.clone())
+    id
+}
+
+/// Convenience helper to add a `(name, text)` source and return its dense `u32` ID.
+pub fn SourceMap.add_str(mut m: SourceMap, name: str, text: str) -> u32 {
+    m.add(NamedSource.new(name, text))
+}
+
+/// Number of registered sources.
+pub fn SourceMap.len(m: SourceMap) -> u64 {
+    m.sources.len()
+}
+
+/// Whether no sources have been registered.
+pub fn SourceMap.is_empty(m: SourceMap) -> bool {
+    m.sources.is_empty()
+}
+
+/// Look up a `NamedSource` by its dense `u32` ID.
+pub fn SourceMap.get(m: SourceMap, id: u32) -> Option<NamedSource> {
+    let idx = id.to_u64()
+    if idx < m.sources.len() {
+        Option.Some(m.sources[idx].clone())
+    } else {
+        Option.None
+    }
+}

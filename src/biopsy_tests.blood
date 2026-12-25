@@ -1,0 +1,408 @@
+namespace biopsy
+
+// ---------------------------------------------------------------------------
+// Test helper types exercising `@derive(biopsy.Diagnostic)`
+// ---------------------------------------------------------------------------
+
+@derive(biopsy.Diagnostic)
+@biopsy.Diagnostic(
+    code: "biopsy::test::simple",
+    message: "unexpected token `{found}`, expected `{expected}`",
+    help: "replace `{found}` with `{expected}`",
+    url: "https://example.com/errors/simple",
+)
+priv struct SimpleDerivedError {
+    priv expected: str,
+    priv found: str,
+    @biopsy.Diagnostic(source_code: true)
+    priv src: biopsy.NamedSource,
+    @biopsy.Diagnostic(label: "expected `{expected}` here", primary: true)
+    priv span: biopsy.SourceSpan,
+}
+
+@derive(Copy, biopsy.Diagnostic)
+@biopsy.Diagnostic(
+    code: "biopsy::test::cause",
+    message: "low-level parse failure at byte {offset}",
+)
+priv struct InnerCauseError {
+    priv offset: u64,
+}
+
+@derive(biopsy.Diagnostic)
+@biopsy.Diagnostic(code: "biopsy::test::default_code")
+priv enum CompilerDiagnostic {
+    @biopsy.Diagnostic(
+        code: "nash::type::mismatch",
+        message: "type mismatch: expected `{expected}`, found `{found}`",
+        help: "convert the value to `{expected}` or adjust the annotation",
+    )
+    TypeMismatch {
+        expected: str,
+        found: str,
+        @biopsy.Diagnostic(source_code: true)
+        src: biopsy.NamedSource,
+        @biopsy.Diagnostic(label: "expected `{expected}`", primary: true)
+        at: biopsy.SourceSpan,
+        @biopsy.Diagnostic(label: "type `{found}` inferred here")
+        origin: Option<biopsy.SourceSpan>,
+    },
+
+    @biopsy.Diagnostic(
+        code: "nash::lint::unused",
+        severity: .Warning,
+        message: "unused binding `{name}`",
+        help: "prefix with `_{name}` to silence this warning",
+    )
+    UnusedBinding {
+        name: str,
+        @biopsy.Diagnostic(source_code: true)
+        src: biopsy.NamedSource,
+        @biopsy.Diagnostic(label: "never read", primary: true)
+        span: biopsy.SourceSpan,
+    },
+
+    @biopsy.Diagnostic(
+        message: "failed to load module `{module_name}`",
+    )
+    ModuleLoadFailed {
+        module_name: str,
+        @biopsy.Diagnostic(cause: true)
+        inner: InnerCauseError,
+    },
+
+    @biopsy.Diagnostic(transparent: true)
+    Wrapped(SimpleDerivedError),
+}
+
+/// Doc comment fallback headline for derived diagnostics.
+@derive(biopsy.Diagnostic)
+@biopsy.Diagnostic(severity: .Advice)
+priv struct DocFallbackDiag {
+    @biopsy.Diagnostic(help_field: true)
+    priv dynamic_help: Option<str>,
+    @biopsy.Diagnostic(code_field: true)
+    priv dynamic_code: str,
+    @biopsy.Diagnostic(related: true)
+    priv notes: Vec<InnerCauseError>,
+}
+
+/// Custom syntax highlighter for tests (highlights `let` in cyan).
+@derive(Copy)
+priv struct KeywordHighlighter {}
+
+impl Highlighter for KeywordHighlighter {
+    fn highlight_line(h: KeywordHighlighter, language: str, line: str) -> Vec<HighlightSpan> {
+        let _ = h
+        let spans = Vec.new<HighlightSpan>()
+        if language != "nash" {
+            return spans
+        }
+        let bs = std.bytes.of_str(line)
+        let n = bs.len()
+        let i: u64 = 0u64
+        while i + 3u64 <= n {
+            if line[i..i + 3u64] == "let" {
+                spans.push(HighlightSpan {
+                    start: i,
+                    end: i + 3u64,
+                    style: Style.color(.Cyan).with_bold(),
+                })
+                i += 3u64
+            } else {
+                i += 1u64
+            }
+        }
+        spans
+    }
+}
+
+priv fn contains_substr(haystack: str, needle: str) -> bool {
+    let hb = std.bytes.of_str(haystack)
+    let nb = std.bytes.of_str(needle)
+    if nb.len() == 0u64 { return true }
+    if nb.len() > hb.len() { return false }
+    let limit = hb.len() - nb.len()
+    for i in 0..=limit {
+        let matched = for j in 0..nb.len() {
+            if hb[i + j] != nb[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// SourceSpan, NamedSource, SourceMap tests
+// ---------------------------------------------------------------------------
+
+test "named_source_line_col_and_utf8" {
+    let text = "fn main()\n    let π = 314\n    π + 1\n"
+    let src = NamedSource.new("math.nash", text)
+    assert(src.line_count() == 4u64)
+    assert(src.line_text(0u64) == "fn main()")
+    assert(src.line_text(1u64) == "    let π = 314")
+    assert(src.line_text(2u64) == "    π + 1")
+
+    // Byte offset of `=` on line 2 (`fn main()\n` = 10, `    let ` = 8, `π` = 2 bytes, ` ` = 1 -> 21)
+    let lc = src.line_col(21u64)
+    assert(lc.line == 2u64)
+    // Characters before `=`: 4 spaces + `let ` (4) + `π` (1) + ` ` (1) = 10 -> 1-based col 11
+    assert(lc.col == 11u64)
+    let roundtrip = src.offset_of_line_col(2u64, 11u64)
+    assert(roundtrip == 21u64)
+}
+
+test "expand_tabs_and_visual_col" {
+    let line = "\tlet x = 1"
+    assert(expand_tabs(line, 4u64) == "    let x = 1")
+    // Byte 1 is `l` -> visual column 4
+    assert(visual_col_in_line(line, 1u64, 4u64) == 4u64)
+    // Byte 5 is `x` -> visual column 8
+    assert(visual_col_in_line(line, 5u64, 4u64) == 8u64)
+}
+
+// ---------------------------------------------------------------------------
+// GraphicalHandler rendering tests
+// ---------------------------------------------------------------------------
+
+test "graphical_single_line_unicode_nocolor" {
+    let src = "fn add(a: Int, b: Int) -> Int\n    let x: Int = \"hello\"\n    a + b"
+    let ns = NamedSource.new("vault.nash", src)
+    let span = ns.span_from_line_col(2u64, 18u64, 7u64)
+    let report = Report.error("type mismatch: expected `Int`, found `Str`")
+        .with_code("nash::type::mismatch")
+        .with_source(ns)
+        .with_primary_label(span, "expected `Int` here")
+        .with_help("parse the string or change the type annotation to `Str`")
+
+    let out = render_plain(report)
+    assert(contains_substr(out, "  nash::type::mismatch\n"))
+    assert(contains_substr(out, "  × type mismatch: expected `Int`, found `Str`\n"))
+    assert(contains_substr(out, "   ╭─[vault.nash:2:18]\n"))
+    assert(contains_substr(out, " 2 │     let x: Int = \"hello\"\n"))
+    assert(contains_substr(out, "   │                  ───┬───\n"))
+    assert(contains_substr(out, "   │                     ╰── expected `Int` here\n"))
+    assert(contains_substr(out, "   ╰────\n"))
+    assert(contains_substr(out, "  help: parse the string or change the type annotation to `Str`\n"))
+}
+
+test "graphical_multiple_labels_same_line_connectors" {
+    let src = "    let x: Int = \"hello\""
+    let ns = NamedSource.new("vault.nash", src)
+    let ty_span = ns.span_from_line_col(1u64, 12u64, 3u64)
+    let val_span = ns.span_from_line_col(1u64, 18u64, 7u64)
+
+    let report = Report.error("incompatible types")
+        .with_source(ns)
+        .with_secondary_label(ty_span, "expected `Int` due to this annotation")
+        .with_primary_label(val_span, "found `Str`")
+
+    let out = render_plain(report)
+    assert(contains_substr(out, " 1 │     let x: Int = \"hello\"\n"))
+    assert(contains_substr(out, "   │            ─┬─   ───┬───\n"))
+    assert(contains_substr(out, "   │             │       ╰── found `Str`\n"))
+    assert(contains_substr(out, "   │             ╰── expected `Int` due to this annotation\n"))
+}
+
+test "graphical_point_span_uses_uarrow" {
+    let src = "let x = 1 + "
+    let ns = NamedSource.new("expr.nash", src)
+    let sp = SourceSpan.point(12u64)
+    let report = Report.error("unexpected end of expression")
+        .with_source(ns)
+        .with_primary_label(sp, "expected expression here")
+
+    let out = render_plain(report)
+    assert(contains_substr(out, "   │             ▲\n"))
+    assert(contains_substr(out, "   │             ╰── expected expression here\n"))
+}
+
+test "graphical_multiline_span_with_rail" {
+    let src = "fn check(x: Int) -> Bool\n    let a = (\n        x +\n        \"bad\"\n    )\n    true"
+    let ns = NamedSource.new("multi.nash", src)
+    let start_off = ns.offset_of_line_col(2u64, 13u64)
+    let end_off = ns.offset_of_line_col(5u64, 6u64)
+    let report = Report.error("invalid parenthesized expression")
+        .with_source(ns)
+        .with_primary_label(SourceSpan.range(start_off, end_off), "this whole expression cannot be typed")
+
+    let out = render_plain(report)
+    assert(contains_substr(out, " 2 │ ╭─▶     let a = (\n"))
+    assert(contains_substr(out, " 3 │ │           x +\n"))
+    assert(contains_substr(out, " 4 │ │           \"bad\"\n"))
+    assert(contains_substr(out, " 5 │ ├─▶     )\n"))
+    assert(contains_substr(out, "   │ ╰── this whole expression cannot be typed\n"))
+}
+
+test "graphical_multi_file_source_map" {
+    let sm = SourceMap.new()
+    let id_a = sm.add_str("types.nash", "pub type Asset = Bytes\n")
+    let id_b = sm.add_str("vault.nash", "let a: Asset = 42\n")
+
+    let report = Report.error("type mismatch across modules")
+        .with_source_map(sm)
+        .with_label(LabeledSpan.primary(SourceSpan.new(15u64, 2u64), "expected `Asset`, found `Int`").in_source(id_b))
+        .with_label(LabeledSpan.at(SourceSpan.new(9u64, 5u64), "`Asset` defined here").in_source(id_a))
+
+    let out = render_plain(report)
+    assert(contains_substr(out, "╭─[vault.nash:1:16]"))
+    assert(contains_substr(out, "╭─[types.nash:1:10]"))
+    assert(contains_substr(out, "`Asset` defined here"))
+}
+
+test "graphical_cause_chain_and_related" {
+    let root = Report.error("missing signature")
+    let mid = Report.error("transaction validation failed").with_cause(root)
+    let rel = Report.advice("consider checking the multisig threshold")
+    let top = Report.error("could not build script").with_cause(mid).with_related(rel)
+
+    let out = render_plain(top)
+    assert(contains_substr(out, "  × could not build script\n"))
+    assert(contains_substr(out, "  ├─▶ transaction validation failed\n"))
+    assert(contains_substr(out, "  ╰─▶ missing signature\n"))
+    assert(contains_substr(out, "    ☞ consider checking the multisig threshold\n"))
+}
+
+test "graphical_ascii_and_ansi_color_and_highlighter" {
+    let ns = NamedSource.new("hi.nash", "let x = 1").with_language("nash")
+    let report = Report.error("bad literal")
+        .with_code("E001")
+        .with_url("https://example.com/E001")
+        .with_source(ns)
+        .with_primary_label(SourceSpan.new(8u64, 1u64), "here")
+
+    let ascii_out = render_ascii(report)
+    assert(contains_substr(ascii_out, "  x bad literal\n"))
+    assert(contains_substr(ascii_out, "   ,-[hi.nash:1:9]\n"))
+    assert(contains_substr(ascii_out, "   `----\n"))
+
+    let ansi_out = GraphicalHandler.new().render_with_highlighter(report, KeywordHighlighter {})
+    // Contains ANSI escape codes and OSC-8 hyperlink
+    assert(contains_substr(ansi_out, "\x1b["))
+    assert(contains_substr(ansi_out, "\x1b]8;;https://example.com/E001\x1b\\"))
+}
+
+// ---------------------------------------------------------------------------
+// NarratableHandler, JsonHandler, CompactHandler tests
+// ---------------------------------------------------------------------------
+
+test "narratable_json_and_compact_handlers" {
+    let ns = NamedSource.new("script.nash", "let x = \"hi\"\n")
+    let report = Report.warning("unused string \"hi\"")
+        .with_code("W01")
+        .with_source(ns)
+        .with_primary_label(SourceSpan.new(8u64, 4u64), "unused")
+        .with_help("remove it")
+
+    let narr = render_narratable(report)
+    assert(contains_substr(narr, "Warning: unused string \"hi\" (code: W01)"))
+    assert(contains_substr(narr, "Begin snippet for script.nash starting at line 1, column 9"))
+    assert(contains_substr(narr, "diagnostic help: remove it"))
+
+    let json = render_json(report)
+    assert(contains_substr(json, "\"message\":\"unused string \\\"hi\\\"\""))
+    assert(contains_substr(json, "\"code\":\"W01\""))
+    assert(contains_substr(json, "\"severity\":\"warning\""))
+    assert(contains_substr(json, "\"filename\":\"script.nash\""))
+    assert(contains_substr(json, "\"line\":1,\"column\":9"))
+
+    let compact = render_compact(report)
+    assert(compact == "script.nash:1:9: warning[W01]: unused string \"hi\"\n")
+}
+
+// ---------------------------------------------------------------------------
+// `@derive(biopsy.Diagnostic)` tests (structs, enums, interpolation, transparent, causes)
+// ---------------------------------------------------------------------------
+
+test "derive_diagnostic_struct_with_interpolation" {
+    let ns = NamedSource.new("parse.nash", "let x = @\n")
+    let err = SimpleDerivedError {
+        expected: "expression",
+        found: "@",
+        src: ns,
+        span: SourceSpan.new(8u64, 1u64),
+    }
+
+    let rep = Diagnostic.diagnostic(err)
+    assert(rep.message == "unexpected token `@`, expected `expression`")
+    assert(rep.code == Option.Some("biopsy::test::simple"))
+    assert(rep.help == Option.Some("replace `@` with `expression`"))
+    assert(rep.url == Option.Some("https://example.com/errors/simple"))
+    assert(rep.labels.len() == 1u64)
+    assert(rep.labels[0].primary)
+    assert(rep.labels[0].label == Option.Some("expected `expression` here"))
+
+    let out = render_plain(err)
+    assert(contains_substr(out, "  biopsy::test::simple (https://example.com/errors/simple)\n"))
+    assert(contains_substr(out, "  × unexpected token `@`, expected `expression`\n"))
+    assert(contains_substr(out, "   ╭─[parse.nash:1:9]\n"))
+    assert(contains_substr(out, "  help: replace `@` with `expression`\n"))
+}
+
+test "derive_diagnostic_enum_variants_and_transparent_and_causes" {
+    let ns = NamedSource.new("check.nash", "let a: Int = true\n")
+    let e1 = CompilerDiagnostic.TypeMismatch {
+        expected: "Int",
+        found: "Bool",
+        src: ns.clone(),
+        at: SourceSpan.new(13u64, 4u64),
+        origin: Option.Some(SourceSpan.new(7u64, 3u64)),
+    }
+    let out1 = render_plain(e1)
+    assert(contains_substr(out1, "  nash::type::mismatch\n"))
+    assert(contains_substr(out1, "  × type mismatch: expected `Int`, found `Bool`\n"))
+    assert(contains_substr(out1, "expected `Int`"))
+    assert(contains_substr(out1, "type `Bool` inferred here"))
+
+    let e2 = CompilerDiagnostic.UnusedBinding {
+        name: "a",
+        src: ns.clone(),
+        span: SourceSpan.new(4u64, 1u64),
+    }
+    let out2 = render_plain(e2)
+    assert(contains_substr(out2, "  ⚠ unused binding `a`\n"))
+    assert(contains_substr(out2, "  help: prefix with `_a` to silence this warning\n"))
+
+    let e3 = CompilerDiagnostic.ModuleLoadFailed {
+        module_name: "~/vault",
+        inner: InnerCauseError { offset: 42u64 },
+    }
+    let out3 = render_plain(e3)
+    assert(contains_substr(out3, "  biopsy::test::default_code\n"))
+    assert(contains_substr(out3, "  × failed to load module `~/vault`\n"))
+    assert(contains_substr(out3, "  ╰─▶ low-level parse failure at byte 42\n"))
+
+    let e4 = CompilerDiagnostic.Wrapped(SimpleDerivedError {
+        expected: "identifier",
+        found: "42",
+        src: ns,
+        span: SourceSpan.new(4u64, 1u64),
+    })
+    let rep4 = Diagnostic.diagnostic(e4)
+    assert(rep4.code == Option.Some("biopsy::test::simple"))
+    assert(rep4.message == "unexpected token `42`, expected `identifier`")
+}
+
+test "derive_diagnostic_doc_fallback_and_dynamic_fields" {
+    let notes = Vec.new<InnerCauseError>()
+    notes.push(InnerCauseError { offset: 7u64 })
+    let d = DocFallbackDiag {
+        dynamic_help: Option.Some("try running `nash fmt`"),
+        dynamic_code: "DYN01",
+        notes,
+    }
+    let rep = Diagnostic.diagnostic(d)
+    assert(rep.severity == .Advice)
+    assert(rep.message == "Doc comment fallback headline for derived diagnostics.")
+    assert(rep.code == Option.Some("DYN01"))
+    assert(rep.help == Option.Some("try running `nash fmt`"))
+    assert(rep.related.len() == 1u64)
+    assert(rep.related[0].message == "low-level parse failure at byte 7")
+}
