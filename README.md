@@ -1,5 +1,7 @@
 # biopsy
 
+[![BloodPkg](https://bloodpkg.org/badge/rvcas/biopsy.svg)](https://bloodpkg.org/pkg/rvcas/biopsy/)
+
 Miette-inspired pretty diagnostic reporting for [Blood](https://blood-lang.org), complete with a compile-time `@derive(biopsy.Diagnostic)` deriver and composable Blood services & layers.
 
 - **Pure & zero-dependency core (`caps: []`)** — works in CLIs, libraries, tests, and WASM without host capability grants.
